@@ -41,7 +41,7 @@ so they always run. Tests that need the R reference's example BigWigs skip
 when `_reference/` is absent; the committed parity goldens still run.
 
 What the suite is built to catch, and the habits behind it, is described in
-[CLAUDE.md](CLAUDE.md) ("How the suite is structured"). In short: every bug
+[AGENTS.md](AGENTS.md) ("How the suite is structured"). In short: every bug
 gets a regression test, fast paths are tested for equivalence with the
 reference path, and every `FitStatus` is reached deliberately so a failure can
 never turn into a zero.

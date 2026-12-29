@@ -20,7 +20,7 @@ Geometry, per locus:
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Literal
@@ -326,8 +326,6 @@ def _build(annotation: Annotation, config: DesignConfig) -> Design:
     masks: list[np.ndarray] = []
     bin_lengths: list[np.ndarray] = []
     model_spans: list[np.ndarray] = []
-    map_rows: list[dict] = []
-    model_rows: list[dict] = []
 
     # Per-locus transcript slices from one stable sort: within a locus,
     # transcripts keep their input order, exactly as `partition_by(...,
@@ -340,8 +338,10 @@ def _build(annotation: Annotation, config: DesignConfig) -> Design:
     tx_start = grouped["start"].to_numpy()[order]
     tx_end = grouped["end"].to_numpy()[order]
     tx_plus = grouped["strand"].to_numpy()[order] == "+"
-    tx_id = grouped["transcript_id"].to_numpy()[order]
-    tx_gene = grouped["gene_id"].to_numpy()[order]
+    raw_tx_id = grouped["transcript_id"].to_list()
+    tx_id = [raw_tx_id[i] for i in order]
+    raw_tx_gene = grouped["gene_id"].to_list()
+    tx_gene = [raw_tx_gene[i] for i in order]
     locus_ids = loci["locus_id"].to_numpy()
     first = np.searchsorted(tx_locus, locus_ids, side="left")
     last = np.searchsorted(tx_locus, locus_ids, side="right")
@@ -350,8 +350,9 @@ def _build(annotation: Annotation, config: DesignConfig) -> Design:
     locus_names = loci["locus_name"].to_list()
     n_bins_all = -(-(locus_hi - locus_lo) // width)  # ceil division
 
+    tables = DesignTableAccumulator()
     for row in range(n_loci):
-        a, b = first[row], last[row]
+        a, b = int(first[row]), int(last[row])
         lo, hi = int(locus_lo[row]), int(locus_hi[row])
         built = build_locus(
             LocusTranscripts(
@@ -367,18 +368,16 @@ def _build(annotation: Annotation, config: DesignConfig) -> Design:
             n_bins=int(n_bins_all[row]),
             clip_end=hi,
             config=config,
+            tables=tables,
         )
         models.append(built.model)
         masks.append(built.mask)
         bin_lengths.append(built.bin_lengths)
         model_spans.append(built.spans)
-        model_rows.extend(built.model_rows)
-        map_rows.extend(built.map_rows)
 
     bins = _bins_table(loci, n_bins_all, width, masks)
 
-    transcript_map = transcript_map_frame(map_rows)
-    model_table = model_table_frame(model_rows)
+    transcript_map, model_table = tables.build()
 
     return Design(
         bins=bins,
@@ -419,6 +418,58 @@ _MODEL_TABLE_SCHEMA = {
 }
 
 
+class DesignTableAccumulator:
+    """Columnar accumulator for `Design.transcript_map` and `Design.model_table`.
+
+    Collecting parallel column lists instead of per-row Python dicts avoids
+    tens of thousands of dict allocations and lets Polars ingest columns
+    directly without row transposition.
+    """
+
+    def __init__(self) -> None:
+        self.m_locus_id: list[int] = []
+        self.m_model_index: list[int] = []
+        self.m_model_id: list[str] = []
+        self.m_eq_size: list[int] = []
+        self.m_has_support: list[bool] = []
+
+        self.t_transcript_id: list[str] = []
+        self.t_gene_id: list[str | None] = []
+        self.t_locus_id: list[int] = []
+        self.t_model_index: list[int] = []
+        self.t_model_id: list[str] = []
+        self.t_eq_size: list[int] = []
+        self.t_identifiable: list[bool] = []
+        self.t_has_support: list[bool] = []
+
+    def build(self) -> tuple[pl.DataFrame, pl.DataFrame]:
+        """Materialize sorted ``(transcript_map, model_table)`` frames."""
+        transcript_map = pl.DataFrame(
+            {
+                "transcript_id": self.t_transcript_id,
+                "gene_id": self.t_gene_id,
+                "locus_id": self.t_locus_id,
+                "model_index": self.t_model_index,
+                "model_id": self.t_model_id,
+                "equivalence_class_size": self.t_eq_size,
+                "exactly_identifiable": self.t_identifiable,
+                "has_support": self.t_has_support,
+            },
+            schema=_TRANSCRIPT_MAP_SCHEMA,
+        ).sort("locus_id", "model_index", "transcript_id")
+        model_table = pl.DataFrame(
+            {
+                "locus_id": self.m_locus_id,
+                "model_index": self.m_model_index,
+                "model_id": self.m_model_id,
+                "equivalence_class_size": self.m_eq_size,
+                "has_support": self.m_has_support,
+            },
+            schema=_MODEL_TABLE_SCHEMA,
+        ).sort("locus_id", "model_index")
+        return transcript_map, model_table
+
+
 def transcript_map_frame(rows: list[dict]) -> pl.DataFrame:
     """`Design.transcript_map` from per-transcript rows."""
     return pl.DataFrame(rows, schema=_TRANSCRIPT_MAP_SCHEMA).sort(
@@ -433,13 +484,13 @@ def model_table_frame(rows: list[dict]) -> pl.DataFrame:
 
 @dataclass(frozen=True)
 class LocusTranscripts:
-    """One locus's transcripts, as parallel arrays in input order."""
+    """One locus's transcripts, as parallel sequences in input order."""
 
     starts: np.ndarray
     ends: np.ndarray
     plus: np.ndarray
-    transcript_ids: np.ndarray
-    gene_ids: np.ndarray
+    transcript_ids: Sequence[str] | np.ndarray
+    gene_ids: Sequence[str | None] | np.ndarray
 
 
 @dataclass(frozen=True)
@@ -454,6 +505,9 @@ class BuiltLocus:
     map_rows: list[dict]
 
 
+_MODEL_ID_PREFIX = b"dienr.model.v1\x00"
+
+
 def build_locus(
     transcripts: LocusTranscripts,
     *,
@@ -464,6 +518,7 @@ def build_locus(
     clip_end: int,
     config: DesignConfig,
     tail: np.ndarray | None = None,
+    tables: DesignTableAccumulator | None = None,
 ) -> BuiltLocus:
     """Bins, masks, models and equivalence classes for one locus window.
 
@@ -483,104 +538,252 @@ def build_locus(
             zero masked bins and before equivalence classes are formed --
             members of a class can have different PAS bins once masking hides
             the difference, and then their tails differ.
+        tables: Optional columnar accumulator to append model/transcript rows
+            into directly, skipping per-row dict creation.
     """
     width = config.bin_size
     starts, ends, plus = transcripts.starts, transcripts.ends, transcripts.plus
-    bin_starts = window_start + np.arange(n_bins, dtype=np.int64) * width
-    bin_ends = bin_starts + width
+    n_tx = starts.size
+
     # A bin overhanging `clip_end` has a shorter usable extent.
-    effective = np.minimum(bin_ends, clip_end) - bin_starts
-
-    matrix = _occupancy_matrix(starts, ends, bin_starts, bin_ends, width)
-
-    # Masks come from the *unrounded* occupancy, and rounding happens after.
-    # The order matters and is not interchangeable: a transcript whose first
-    # bin is less than half covered rounds to zero there, so deriving the
-    # mask from the rounded matrix would put its 5' anchor one bin too far
-    # in and shift every masked bin with it. That silently changed which
-    # models collapsed together on 12 of 124 loci in the benchmark, in both
-    # directions, while every small fixture still passed.
-    if config.uses_base_windows:
-        masked = _mask_bins_by_bases(starts, ends, plus, bin_starts, bin_ends, config)
+    window_end = window_start + n_bins * width
+    if clip_end >= window_end:
+        effective = np.full(n_bins, float(width), dtype=np.float64)
+    elif n_bins > 0 and clip_end > window_end - width:
+        effective = np.full(n_bins, float(width), dtype=np.float64)
+        effective[-1] = float(clip_end - (window_end - width))
     else:
-        masked = _mask_bins(matrix, plus, config)
-    rounded = _BIN_OPERATIONS[config.bin_operation](matrix)
-    # Read the occupied span off the rounded matrix before masking zeroes
-    # its ends, then keep only the representative columns' spans.
-    spans = _occupied_spans(rounded)
-    if tail is not None:
-        _add_tails(rounded, spans, plus, tail)
-    rounded[masked, :] = 0.0
+        bin_starts = window_start + np.arange(n_bins, dtype=np.int64) * width
+        effective = (np.minimum(bin_starts + width, clip_end) - bin_starts).astype(np.float64)
 
-    representatives, class_members = _collapse(rounded)
-    reduced = rounded[:, representatives]
+    # Every transcript is a contiguous interval, so its unrounded bin range
+    # [l0, h0] and its rounded bin range [f, last_b] are determined in O(n_tx)
+    # from its two endpoints without materializing an (n_bins, n_tx) fractional
+    # occupancy matrix. Masks still come from the *unrounded* bounds [l0, h0]
+    # before rounding: a transcript whose first bin is less than half covered
+    # rounds to zero there, and anchoring the 5' mask on the rounded matrix
+    # shifts every masked bin by one.
+    raw_b0 = (starts - window_start) // width
+    raw_b1 = (ends - 1 - window_start) // width
+
+    masked = np.zeros(n_bins, dtype=bool)
+    if config.uses_base_windows:
+        _mask_bins_by_bases_direct(masked, starts, ends, plus, window_start, width, n_bins, config)
+    elif config.uses_bin_counts:
+        start_in, start_out = config.mask_start_bins
+        end_in, end_out = config.mask_end_bins
+        for j in range(n_tx):
+            s, e = int(starts[j]), int(ends[j])
+            if s >= e:
+                continue
+            rb0, rb1 = int(raw_b0[j]), int(raw_b1[j])
+            if rb1 < 0 or rb0 >= n_bins:
+                continue
+            l0 = 0 if rb0 < 0 else rb0
+            h0 = n_bins - 1 if rb1 >= n_bins else rb1
+            if plus[j]:
+                if start_in or start_out:
+                    masked[max(0, l0 - start_out) : min(n_bins, l0 + start_in)] = True
+                if end_in or end_out:
+                    masked[max(0, h0 - end_in + 1) : min(n_bins, h0 + end_out + 1)] = True
+            else:
+                if start_in or start_out:
+                    masked[max(0, h0 - start_in + 1) : min(n_bins, h0 + start_out + 1)] = True
+                if end_in or end_out:
+                    masked[max(0, l0 - end_out) : min(n_bins, l0 + end_in)] = True
+
+    # Build the rounded matrix row-major as (n_tx, n_bins) so each transcript's
+    # bin vector is C-contiguous for hashing and model_id generation, then
+    # transpose only the surviving representative columns into (n_bins, n_models).
+    bin_op = config.bin_operation
+    rows_mat = np.zeros((n_tx, n_bins), dtype=np.float64)
+    spans = np.full((n_tx, 2), -1, dtype=np.int64)
+    for j in range(n_tx):
+        s, e = int(starts[j]), int(ends[j])
+        if s >= e:
+            continue
+        rb0, rb1 = int(raw_b0[j]), int(raw_b1[j])
+        if rb1 < 0 or rb0 >= n_bins:
+            continue
+        l0 = 0 if rb0 < 0 else rb0
+        h0 = n_bins - 1 if rb1 >= n_bins else rb1
+        if l0 == h0:
+            b_start = window_start + l0 * width
+            ov = min(b_start + width, e) - max(b_start, s)
+            if bin_op == "round":
+                # IEEE round-half-to-even maps 0.5 -> 0.0, so round(ov/width) == 1 iff 2*ov > width.
+                keep = 2 * ov > width
+            elif bin_op == "floor":
+                keep = ov >= width
+            else:
+                keep = ov > 0
+            if keep:
+                rows_mat[j, l0] = 1.0
+                spans[j, 0] = l0
+                spans[j, 1] = l0
+        else:
+            b0_start = window_start + l0 * width
+            ov0 = min(b0_start + width, e) - max(b0_start, s)
+            b1_start = window_start + h0 * width
+            ov1 = min(b1_start + width, e) - max(b1_start, s)
+            if bin_op == "round":
+                f = l0 if 2 * ov0 > width else l0 + 1
+                last_b = h0 if 2 * ov1 > width else h0 - 1
+            elif bin_op == "floor":
+                f = l0 if ov0 >= width else l0 + 1
+                last_b = h0 if ov1 >= width else h0 - 1
+            else:
+                f = l0 if ov0 > 0 else l0 + 1
+                last_b = h0 if ov1 > 0 else h0 - 1
+            if f <= last_b:
+                rows_mat[j, f : last_b + 1] = 1.0
+                spans[j, 0] = f
+                spans[j, 1] = last_b
+
+    if tail is not None:
+        tail_len = tail.size
+        for j in range(n_tx):
+            f, last_b = int(spans[j, 0]), int(spans[j, 1])
+            if f < 0:
+                continue  # no occupied bin even before masking
+            if plus[j]:
+                hi_t = min(last_b + 1 + tail_len, n_bins)
+                if hi_t > last_b + 1:
+                    rows_mat[j, last_b + 1 : hi_t] += tail[: hi_t - (last_b + 1)]
+            else:
+                lo_t = max(f - tail_len, 0)
+                n_add = f - lo_t
+                if n_add > 0:
+                    rows_mat[j, lo_t:f] += tail[n_add - 1 :: -1]
+
+    if masked.any():
+        rows_mat[:, masked] = 0.0
+
+    if n_tx == 1:
+        representatives = [0]
+        class_members = [[0]]
+        rep_keys = [rows_mat[0].tobytes()]
+    else:
+        classes: dict[bytes, list[int]] = {}
+        for j in range(n_tx):
+            key = rows_mat[j].tobytes()
+            group = classes.get(key)
+            if group is None:
+                classes[key] = [j]
+            else:
+                group.append(j)
+        rep_keys = list(classes.keys())
+        class_members = list(classes.values())
+        representatives = [group[0] for group in class_members]
+
+    reduced = np.ascontiguousarray(rows_mat[representatives].T)
+    locus_name_bytes = locus_name.encode()
 
     model_rows: list[dict] = []
     map_rows: list[dict] = []
-    for model_index, member_columns in enumerate(class_members):
+    tx_ids = transcripts.transcript_ids
+    gene_ids = transcripts.gene_ids
+    for model_index, (member_columns, key_bytes) in enumerate(
+        zip(class_members, rep_keys, strict=True)
+    ):
         size = len(member_columns)
-        model_id = _model_id(locus_name, reduced[:, model_index])
-        has_support = bool(reduced[:, model_index].any())
-        model_rows.append(
-            {
-                "locus_id": locus_id,
-                "model_index": model_index,
-                "model_id": model_id,
-                "equivalence_class_size": size,
-                "has_support": has_support,
-            }
-        )
-        for column in member_columns:
-            map_rows.append(
+        hasher = hashlib.sha256(_MODEL_ID_PREFIX)
+        hasher.update(locus_name_bytes)
+        hasher.update(b"\x00")
+        hasher.update(key_bytes)
+        model_id = hasher.hexdigest()[:16]
+        has_support = bool(rows_mat[member_columns[0]].any())
+        identifiable = size == 1
+        if tables is not None:
+            tables.m_locus_id.append(locus_id)
+            tables.m_model_index.append(model_index)
+            tables.m_model_id.append(model_id)
+            tables.m_eq_size.append(size)
+            tables.m_has_support.append(has_support)
+            for column in member_columns:
+                tables.t_transcript_id.append(tx_ids[column])
+                tables.t_gene_id.append(gene_ids[column])
+                tables.t_locus_id.append(locus_id)
+                tables.t_model_index.append(model_index)
+                tables.t_model_id.append(model_id)
+                tables.t_eq_size.append(size)
+                tables.t_identifiable.append(identifiable)
+                tables.t_has_support.append(has_support)
+        else:
+            model_rows.append(
                 {
-                    "transcript_id": transcripts.transcript_ids[column],
-                    "gene_id": transcripts.gene_ids[column],
                     "locus_id": locus_id,
                     "model_index": model_index,
                     "model_id": model_id,
                     "equivalence_class_size": size,
-                    "exactly_identifiable": size == 1,
                     "has_support": has_support,
                 }
             )
+            for column in member_columns:
+                map_rows.append(
+                    {
+                        "transcript_id": tx_ids[column],
+                        "gene_id": gene_ids[column],
+                        "locus_id": locus_id,
+                        "model_index": model_index,
+                        "model_id": model_id,
+                        "equivalence_class_size": size,
+                        "exactly_identifiable": identifiable,
+                        "has_support": has_support,
+                    }
+                )
     return BuiltLocus(
-        model=np.ascontiguousarray(reduced),
+        model=reduced,
         mask=masked,
-        bin_lengths=effective.astype(np.float64),
+        bin_lengths=effective,
         spans=spans[representatives, :],
         model_rows=model_rows,
         map_rows=map_rows,
     )
 
 
-def _add_tails(matrix: np.ndarray, spans: np.ndarray, plus: np.ndarray, tail: np.ndarray) -> None:
-    """Add `tail` to each column past its span, downstream of its PAS, in place."""
-    n_bins = matrix.shape[0]
-    for j in range(matrix.shape[1]):
-        first, last = int(spans[j, 0]), int(spans[j, 1])
-        if first < 0:
-            continue  # no occupied bin even before masking
-        if plus[j]:
-            rows = np.arange(last + 1, min(last + 1 + tail.size, n_bins))
-        else:
-            rows = np.arange(first - 1, max(first - 1 - tail.size, -1), -1)
-        matrix[rows, j] += tail[: rows.size]
+def _mask_bins_by_bases_direct(
+    masked: np.ndarray,
+    tx_starts: np.ndarray,
+    tx_ends: np.ndarray,
+    plus: np.ndarray,
+    window_start: int,
+    width: int,
+    n_bins: int,
+    config: DesignConfig,
+) -> None:
+    """Set `masked` in place for base-specified TSS and PAS windows.
 
-
-def _occupied_spans(matrix: np.ndarray) -> np.ndarray:
-    """First and last occupied bin per column, as an ``(n_cols, 2)`` int array.
-
-    Columns with no occupied bin -- a transcript shorter than the rounding
-    threshold -- get ``(-1, -1)`` rather than a silently wrong range.
+    A bin is masked when it overlaps the genomic window around any
+    transcript's TSS or PAS, oriented along the direction of transcription and
+    clipped to the locus window. The union across transcripts is deliberate:
+    an initiation spike from one transcript's TSS contaminates that bin for
+    every transcript running through it.
     """
-    occupied = matrix != 0
-    any_occupied = occupied.any(axis=0)
-    first = np.argmax(occupied, axis=0)
-    # argmax on the reversed rows gives the distance from the end.
-    last = occupied.shape[0] - 1 - np.argmax(occupied[::-1, :], axis=0)
-    spans = np.stack([first, last], axis=1).astype(np.int64)
-    spans[~any_occupied, :] = -1
-    return spans
+    n_tx = tx_starts.size
+    for window, is_tss in ((config.mask_tss, True), (config.mask_pas, False)):
+        # (0, 0) disables that end rather than masking the single anchor base.
+        if window is None or window == (0, 0):
+            continue
+        upstream, downstream = window
+        for j in range(n_tx):
+            is_plus = bool(plus[j])
+            if is_tss:
+                anchor = int(tx_starts[j]) if is_plus else int(tx_ends[j]) - 1
+            else:
+                anchor = int(tx_ends[j]) - 1 if is_plus else int(tx_starts[j])
+            if is_plus:
+                lo = anchor - upstream
+                hi = anchor + downstream + 1
+            else:
+                lo = anchor - downstream
+                hi = anchor + upstream + 1
+            if hi <= lo:
+                continue
+            b_lo = (lo - window_start) // width
+            b_hi = (hi - 1 - window_start) // width
+            if b_hi >= 0 and b_lo < n_bins:
+                masked[max(0, b_lo) : min(n_bins, b_hi + 1)] = True
 
 
 def _bins_table(
@@ -615,176 +818,6 @@ def _bins_table(
             "masked": pl.Boolean,
         },
     )
-
-
-def _occupancy_matrix(
-    tx_starts: np.ndarray,
-    tx_ends: np.ndarray,
-    bin_starts: np.ndarray,
-    bin_ends: np.ndarray,
-    width: int,
-) -> np.ndarray:
-    """Fractional occupancy of each bin by each transcript.
-
-    Returns a ``(n_bins, n_transcripts)`` array of ``overlap / width``. Dividing
-    by the nominal width rather than the effective length is deliberate: it
-    keeps a fully covered bin at exactly 1.0 and matches the published method.
-    """
-    starts = tx_starts[None, :]
-    ends = tx_ends[None, :]
-    overlap = np.minimum(bin_ends[:, None], ends) - np.maximum(bin_starts[:, None], starts)
-    np.maximum(overlap, 0, out=overlap)
-    return overlap.astype(np.float64) / width
-
-
-def _mask_bins(
-    matrix: np.ndarray,
-    plus: np.ndarray,
-    config: DesignConfig,
-) -> np.ndarray:
-    """Union of per-transcript masked bins for one locus.
-
-    For each transcript the first and last occupied bins are located, then bins
-    are masked inward and outward from each end. Which end counts as 5' depends
-    on strand, so a minus-strand transcript takes `mask_start_bins` at its
-    highest-coordinate bin.
-
-    Vectorized over transcripts: each of the four marks is one broadcast of
-    ``origin + step * arange(count)``. Marking one transcript at a time was
-    326k calls at genome scale (plan 14.4).
-
-    Returns a boolean array over bins; True means masked.
-    """
-    n_bins = matrix.shape[0]
-    masked = np.zeros(n_bins, dtype=bool)
-    start_in, start_out = config.mask_start_bins
-    end_in, end_out = config.mask_end_bins
-    if start_in == start_out == end_in == end_out == 0:
-        return masked
-
-    occupied = matrix != 0
-    present = occupied.any(axis=0)
-    low = np.argmax(occupied, axis=0)[present]
-    high = (n_bins - 1 - np.argmax(occupied[::-1, :], axis=0))[present]
-    plus = np.asarray(plus, dtype=bool)[present]
-
-    # On the minus strand the 5' end sits at the higher coordinate, so
-    # "inward" runs toward lower bin indices.
-    five_prime = np.where(plus, low, high)
-    three_prime = np.where(plus, high, low)
-    inward = np.where(plus, 1, -1)
-    outward = -inward
-
-    _mark(masked, five_prime, start_in, inward)
-    _mark(masked, five_prime + outward, start_out, outward)
-    _mark(masked, three_prime, end_in, -inward)
-    _mark(masked, three_prime - outward, end_out, -outward)
-    return masked
-
-
-def _mask_bins_by_bases(
-    tx_starts: np.ndarray,
-    tx_ends: np.ndarray,
-    plus: np.ndarray,
-    bin_starts: np.ndarray,
-    bin_ends: np.ndarray,
-    config: DesignConfig,
-) -> np.ndarray:
-    """Union of masked bins from base-specified TSS and PAS windows.
-
-    A bin is masked when it overlaps the genomic window around any
-    transcript's TSS or PAS. Windows are given in the direction of
-    transcription, so ``mask_tss=(1000, 1000)`` masks 1 kb either side of the
-    TSS on both strands, with the genomic orientation flipped for minus-strand
-    transcripts.
-
-    Windows are clipped to the locus, because bins exist only inside it. An
-    isolated transcript's locus starts at its own TSS, so an upstream window
-    has nothing to act on there; it bites only where another transcript
-    extends the locus further back. Nothing is silently lost -- there is no
-    data outside the locus to discard -- but a caller comparing masked spans
-    between loci should expect that asymmetry.
-
-    The union across transcripts is deliberate and not a limitation. Masking
-    encodes "the observed signal in this bin is untrustworthy", which is a
-    property of the bin, not of a model: an initiation spike from one
-    transcript's TSS contaminates that bin for every transcript running
-    through it. Masking per model while leaving the shared count vector intact
-    would ask the surviving models to explain signal they did not generate.
-    The cost is real -- see `Design.masked_fraction` -- but it is the correct
-    treatment, and the way to reduce it is to mask a narrower window or to
-    exclude transcripts known to be inactive, not to narrow the union.
-
-    Returns a boolean array over bins; True means masked.
-    """
-    masked = np.zeros(bin_starts.size, dtype=bool)
-    plus = np.asarray(plus, dtype=bool)
-    # Half-open spans: the first transcribed base is `start`, the last is
-    # `end - 1`. Which of those is the TSS depends on strand.
-    tss = np.where(plus, tx_starts, tx_ends - 1)
-    pas = np.where(plus, tx_ends - 1, tx_starts)
-
-    for window, anchor in ((config.mask_tss, tss), (config.mask_pas, pas)):
-        # (0, 0) disables that end, matching how the legacy bin-count form
-        # treats it. Without this it would still mask the single base at
-        # the anchor, and hence its whole bin, which is not what a caller
-        # writing (0, 0) means.
-        if window is None or window == (0, 0):
-            continue
-        upstream, downstream = window
-        # Upstream is the higher coordinate on the minus strand.
-        lo = np.where(plus, anchor - upstream, anchor - downstream)
-        # Half-open window centred so that (u, d) is symmetric when u == d.
-        hi = np.where(plus, anchor + downstream, anchor + upstream) + 1
-        keep = hi > lo
-        lo, hi = lo[keep], hi[keep]
-        hits = (bin_starts[:, None] < hi[None, :]) & (bin_ends[:, None] > lo[None, :])
-        masked |= hits.any(axis=1)
-
-    return masked
-
-
-def _mark(masked: np.ndarray, origin: np.ndarray, count: int, step: np.ndarray) -> None:
-    """Mask `count` bins from each `origin` in its direction `step`, clipped."""
-    if count <= 0 or origin.size == 0:
-        return
-    indices = (origin[:, None] + step[:, None] * np.arange(count)[None, :]).ravel()
-    indices = indices[(indices >= 0) & (indices < masked.size)]
-    masked[indices] = True
-
-
-def _collapse(matrix: np.ndarray) -> tuple[list[int], list[list[int]]]:
-    """Group exactly identical columns of `matrix`.
-
-    Returns the representative column index per equivalence class, and the
-    member columns of each class. Classes appear in order of first occurrence,
-    and the representative is the lowest-indexed member, so the result is
-    deterministic.
-
-    Hashing each column's bytes makes this linear in the number of columns,
-    where the reference implementation is quadratic.
-    """
-    classes: dict[bytes, list[int]] = {}
-    for column in range(matrix.shape[1]):
-        key = np.ascontiguousarray(matrix[:, column]).tobytes()
-        classes.setdefault(key, []).append(column)
-    members = list(classes.values())
-    return [group[0] for group in members], members
-
-
-def _model_id(locus_name: str, column: np.ndarray) -> str:
-    """Stable content-derived model identifier.
-
-    Derived from the locus span and the model's own values, so an unchanged
-    model keeps its identifier across runs and across annotations that happen
-    to share the locus.
-    """
-    hasher = hashlib.sha256()
-    hasher.update(b"dienr.model.v1\x00")
-    hasher.update(locus_name.encode())
-    hasher.update(b"\x00")
-    hasher.update(np.ascontiguousarray(column, dtype=np.float64).tobytes())
-    return hasher.hexdigest()[:16]
 
 
 def _design_digest(annotation_digest: str, config: DesignConfig, model_table: pl.DataFrame) -> str:

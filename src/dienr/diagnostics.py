@@ -81,6 +81,33 @@ def assess(
             ill_conditioned=True,
         )
 
+    if n_estimated == 1:
+        # For a single column the sole singular value is its Euclidean norm;
+        # avoiding LAPACK SVD also avoids cache eviction on serial runs (plan 14.7).
+        col = usable[:, 0]
+        norm = float(np.sqrt(col @ col))
+        if norm <= 0.0:
+            return LocusConditioning(
+                n_bins=n_bins,
+                n_unmasked_bins=int(usable.shape[0]),
+                n_models=n_models,
+                matrix_rank=0,
+                condition_number=float("inf"),
+                smallest_singular_value=0.0,
+                rank_deficient=True,
+                ill_conditioned=True,
+            )
+        return LocusConditioning(
+            n_bins=n_bins,
+            n_unmasked_bins=int(usable.shape[0]),
+            n_models=n_models,
+            matrix_rank=1,
+            condition_number=1.0,
+            smallest_singular_value=norm,
+            rank_deficient=False,
+            ill_conditioned=condition_threshold < 1.0,
+        )
+
     singular = np.linalg.svd(usable, compute_uv=False)
     largest = float(singular[0]) if singular.size else 0.0
     smallest = float(singular[-1]) if singular.size else 0.0

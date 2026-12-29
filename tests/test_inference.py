@@ -274,3 +274,43 @@ def test_fit_locus_with_mean_keeps_nothing_on_shortcuts():
     unsupported[:, 1] = 0.0
     _, kept = poisson.fit_locus_with_mean(unsupported, rng.poisson(4.0, size=models.shape[0]) * 1.0)
     assert kept is None  # a model with no support goes through fit_supported_models
+
+
+@pytest.mark.parametrize("exposure_name", sorted(EXPOSURES))
+@pytest.mark.parametrize("dispersion", [1.0, 2.7])
+@pytest.mark.parametrize(
+    "case",
+    ["single_model", "single_interior_of_three", "two_interior_with_boundary", "with_nan_column"],
+)
+def test_standard_errors_fast_paths_match_full_fisher_reference(exposure_name, dispersion, case):
+    """All `standard_errors` fast paths must match full `fisher_information` + inv."""
+    models, rng, truth = _graded_locus(17)
+    n_bins = models.shape[0]
+    exposure = EXPOSURES[exposure_name](n_bins, rng)
+    if case == "single_model":
+        models = models[:, :1]
+        abundance = np.array([truth[0]])
+    elif case == "single_interior_of_three":
+        abundance = np.array([0.0, truth[1], 1e-12])
+    elif case == "two_interior_with_boundary":
+        abundance = np.array([truth[0], 0.0, truth[2]])
+    else:
+        models = models.copy()
+        models[:, 1] = 0.0
+        abundance = np.array([truth[0], np.nan, truth[2]])
+
+    got = inference.standard_errors(models, abundance, exposure=exposure, dispersion=dispersion)
+
+    # Independent reference via full `fisher_information`
+    ab_clean = np.where(np.isnan(abundance), 0.0, abundance)
+    estimated = ~np.isnan(abundance)
+    largest = float(np.max(ab_clean[estimated]))
+    interior = estimated & (ab_clean > max(largest, 1.0) * inference.BOUNDARY_RELATIVE_TOLERANCE)
+    info = inference.fisher_information(models, ab_clean, exposure=exposure, dispersion=dispersion)
+    block = info[np.ix_(interior, interior)]
+    expected = np.full(abundance.size, np.nan)
+    expected[interior] = np.sqrt(np.diag(np.linalg.inv(block)))
+
+    np.testing.assert_array_equal(np.isnan(got), np.isnan(expected))
+    fin = np.isfinite(expected)
+    np.testing.assert_allclose(got[fin], expected[fin], rtol=1e-12, atol=1e-14)

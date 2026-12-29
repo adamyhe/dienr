@@ -280,26 +280,99 @@ def standard_errors(
     abundance = np.asarray(abundance, dtype=np.float64)
     n_models = abundance.size
     errors = np.full(n_models, np.nan)
+    if n_models == 0:
+        return errors
+    exposure = exposure or Exposure()
+
+    # Single-model fast path: avoids full Fisher matrix assembly, 1x1 SVD, and
+    # 1x1 matrix inversion on the most common locus shape.
+    if n_models == 1:
+        a0 = float(abundance[0])
+        if not np.isfinite(a0) or a0 <= max(a0, 1.0) * BOUNDARY_RELATIVE_TOLERANCE:
+            return errors
+        col = models[:, 0]
+        support = col != 0.0
+        if not support.any():
+            return errors
+        c = col[support]
+        if exposure.bin_exposure is None:
+            s_scalar = float(exposure.sample_scale)
+            mu = s_scalar * (c * a0)
+            s_sq: float | np.ndarray = s_scalar * s_scalar
+        else:
+            s_vec = exposure.sample_scale * exposure.bin_exposure[support]
+            mu = s_vec * (c * a0)
+            s_sq = s_vec * s_vec
+        if exposure.background is not None:
+            mu = mu + exposure.background[support]
+        mu = np.maximum(mu, MU_FLOOR)
+        variance = np.maximum(dispersion * mu, MU_FLOOR)
+        info = float(np.sum((s_sq * (c * c)) / variance))
+        if info > 0.0:
+            errors[0] = float(1.0 / np.sqrt(info))
+        return errors
+
     # A NaN entry is a model with no unmasked bins (an all-zero column, not
     # estimated); it carries no information and is left out like a boundary
     # one. Anything else non-finite means the fit itself is unusable.
     estimated = ~np.isnan(abundance)
-    if n_models == 0 or not estimated.any() or not np.all(np.isfinite(abundance[estimated])):
+    if not estimated.any() or not np.all(np.isfinite(abundance[estimated])):
         return errors
-    abundance = np.where(estimated, abundance, 0.0)
+    abundance = abundance if estimated.all() else np.where(estimated, abundance, 0.0)
 
     largest = float(np.max(abundance[estimated]))
     interior = estimated & (abundance > max(largest, 1.0) * BOUNDARY_RELATIVE_TOLERANCE)
-    if not interior.any():
+    n_interior = int(interior.sum())
+    if n_interior == 0:
         return errors
 
-    information = fisher_information(models, abundance, exposure=exposure, dispersion=dispersion)
-    # Restrict to the interior block: a boundary parameter contributes no
-    # information about the others' uncertainty beyond what conditioning on it
-    # already implies.
-    block = information[np.ix_(interior, interior)]
-    if block.size == 0:
+    # Restrict directly to usable rows and interior columns: boundary models
+    # contribute no Fisher rows/columns to the interior block, and a 1x1 block
+    # needs neither SVD nor matrix inversion.
+    if n_interior == 1:
+        k = int(np.flatnonzero(interior)[0])
+        col = models[:, k]
+        support = col != 0.0
+        if not support.any():
+            return errors
+        c = col[support]
+        pred = models[support] @ abundance
+        if exposure.bin_exposure is None:
+            s_scalar = float(exposure.sample_scale)
+            mu = s_scalar * pred
+            s_sq = s_scalar * s_scalar
+        else:
+            s_vec = exposure.sample_scale * exposure.bin_exposure[support]
+            mu = s_vec * pred
+            s_sq = s_vec * s_vec
+        if exposure.background is not None:
+            mu = mu + exposure.background[support]
+        mu = np.maximum(mu, MU_FLOOR)
+        variance = np.maximum(dispersion * mu, MU_FLOOR)
+        info = float(np.sum((s_sq * (c * c)) / variance))
+        if info > 0.0:
+            errors[k] = float(1.0 / np.sqrt(info))
         return errors
+
+    usable = usable_bins(models, exposure)
+    if not usable.any():
+        return errors
+    m_usable = models[usable]
+    m_int = m_usable[:, interior]
+    if exposure.bin_exposure is None:
+        s_scalar = float(exposure.sample_scale)
+        mu = s_scalar * (m_usable @ abundance)
+        s_sq_u: float | np.ndarray = s_scalar * s_scalar
+    else:
+        s_vec = exposure.sample_scale * exposure.bin_exposure[usable]
+        mu = s_vec * (m_usable @ abundance)
+        s_sq_u = s_vec * s_vec
+    if exposure.background is not None:
+        mu = mu + exposure.background[usable]
+    mu = np.maximum(mu, MU_FLOOR)
+    variance = np.maximum(dispersion * mu, MU_FLOOR)
+    weight = s_sq_u / variance
+    block = m_int.T @ (m_int * weight[:, None])
 
     singular_values = np.linalg.svd(block, compute_uv=False)
     if singular_values[-1] <= 0 or singular_values[0] / singular_values[-1] > (

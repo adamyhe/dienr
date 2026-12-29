@@ -496,3 +496,96 @@ def test_from_frame_rejects_a_wrong_dtype():
 def test_contigs_property_is_sorted():
     ann = annotation([("a", "chr2", 0, 100, "+"), ("b", "chr1", 0, 100, "+")])
     assert ann.contigs == ["chr1", "chr2"]
+
+
+@pytest.mark.parametrize("bin_operation", ["round", "floor", "ceiling"])
+@pytest.mark.parametrize(
+    "mask_kwargs",
+    [
+        {},
+        {"mask_start_bins": (1, 1), "mask_end_bins": (4, 4)},
+        {"mask_start_bins": (0, 2), "mask_end_bins": (2, 0)},
+        {"mask_tss": (500, 1000), "mask_pas": (1000, 250)},
+    ],
+)
+def test_direct_interval_geometry_matches_explicit_overlap_oracle(bin_operation, mask_kwargs):
+    """O(n_tx) endpoint geometry must stay bit-identical to an explicit overlap matrix."""
+    # Covers sub-bin, exact half-bin (125/250 = 0.5 -> 0 under banker's rounding),
+    # just-over-half (126/250), full-bin, multi-isoform, plus and minus strands.
+    rows = [
+        ("p_sub", "chr1", 100, 150, "+"),
+        ("p_half", "chr1", 100, 225, "+"),
+        ("p_over", "chr1", 100, 226, "+"),
+        ("p_span", "chr1", 100, 3_225, "+"),
+        ("p_alt", "chr1", 600, 2_800, "+"),
+        ("m_half", "chr1", 10_000, 10_125, "-"),
+        ("m_span", "chr1", 10_000, 13_375, "-"),
+        ("m_alt", "chr1", 10_400, 12_900, "-"),
+    ]
+    ann = annotation(rows)
+    design = build_design(ann, bin_size=250, bin_operation=bin_operation, **mask_kwargs)
+    op = {"round": np.round, "floor": np.floor, "ceiling": np.ceil}[bin_operation]
+
+    for lid in range(design.n_loci):
+        lo = design.window_start(lid)
+        n_bins = design.bin_count(lid)
+        bin_starts = lo + np.arange(n_bins, dtype=np.int64) * 250
+        bin_ends = bin_starts + 250
+        ltx = design.transcripts.filter(pl.col("locus_id") == lid)
+        s = ltx["start"].to_numpy()
+        e = ltx["end"].to_numpy()
+        plus = ltx["strand"].to_numpy() == "+"
+        overlap = np.maximum(
+            np.minimum(bin_ends[:, None], e[None, :]) - np.maximum(bin_starts[:, None], s[None, :]),
+            0,
+        )
+        frac = overlap.astype(np.float64) / 250.0
+        rounded = op(frac)
+
+        # Oracle mask from unrounded occupancy / explicit base-window broadcast
+        oracle_mask = np.zeros(n_bins, dtype=bool)
+        if "mask_tss" in mask_kwargs or "mask_pas" in mask_kwargs:
+            tss = np.where(plus, s, e - 1)
+            pas = np.where(plus, e - 1, s)
+            for key, anchor in (("mask_tss", tss), ("mask_pas", pas)):
+                w = mask_kwargs.get(key)
+                if w and w != (0, 0):
+                    up, dn = w
+                    mlo = np.where(plus, anchor - up, anchor - dn)
+                    mhi = np.where(plus, anchor + dn, anchor + up) + 1
+                    oracle_mask |= (
+                        (bin_starts[:, None] < mhi[None, :]) & (bin_ends[:, None] > mlo[None, :])
+                    ).any(axis=1)
+        elif mask_kwargs:
+            si, so = mask_kwargs.get("mask_start_bins", (0, 0))
+            ei, eo = mask_kwargs.get("mask_end_bins", (0, 0))
+            for j in range(s.size):
+                occ = np.flatnonzero(frac[:, j] > 0)
+                if not occ.size:
+                    continue
+                low, high = int(occ[0]), int(occ[-1])
+                fp, tp = (low, high) if plus[j] else (high, low)
+                inw = 1 if plus[j] else -1
+                outw = -inw
+                for orig, cnt, step in (
+                    (fp, si, inw),
+                    (fp + outw, so, outw),
+                    (tp, ei, -inw),
+                    (tp - outw, eo, -outw),
+                ):
+                    for k in range(cnt):
+                        idx = orig + k * step
+                        if 0 <= idx < n_bins:
+                            oracle_mask[idx] = True
+
+        np.testing.assert_array_equal(design.mask(lid), oracle_mask)
+        rounded[oracle_mask, :] = 0.0
+        # Collapse identical columns in order of first occurrence
+        seen: dict[bytes, int] = {}
+        reps: list[int] = []
+        for j in range(rounded.shape[1]):
+            key = np.ascontiguousarray(rounded[:, j]).tobytes()
+            if key not in seen:
+                seen[key] = j
+                reps.append(j)
+        np.testing.assert_array_equal(design.models[lid], rounded[:, reps])

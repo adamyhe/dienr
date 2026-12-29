@@ -26,7 +26,7 @@ from .design import Design
 from .diagnostics import LocusConditioning, assess
 from .results import FitResult, collect_results
 from .solvers import inference, poisson
-from .solvers._glm import Exposure
+from .solvers._glm import Exposure, nan_to_zero
 from .solvers.legacy import LOG_OFFSET, LocusFit, Transform, fit_locus
 from .solvers.penalties import NO_PENALTY, Penalty
 from .status import FitStatus, is_failure
@@ -349,6 +349,15 @@ def _fit_task(task: _LocusTask, options: _FitOptions) -> _TaskOutput:
             prior_status=task.prior,
             log_offset=options.log_offset,
         )
+        if not is_failure(fit.status) and fit.fitted_total is None:
+            estimate = nan_to_zero(fit.abundance)
+            predicted = task.models @ estimate
+            residual = task.observed - predicted
+            fit = replace(
+                fit,
+                fitted_total=float(predicted.sum()),
+                residual_sum_of_squares=float(residual @ residual),
+            )
     else:
         fit, fitted_mean = poisson.fit_locus_with_mean(
             task.models,

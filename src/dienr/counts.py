@@ -241,10 +241,10 @@ def read_binned(
         uncovered positions and positions past a contig end counted as zero.
 
     Raises:
-        KeyError: If `contig` is absent from the file header. figwig itself
-            would only warn and return zeros, which is the silent conflation of
-            `FitStatus.MISSING_CONTIG` with `FitStatus.ALL_ZERO` that section 10
-            of the plan forbids.
+        KeyError: If `contig` is absent from the file header. Checked up front
+            against `chrom_sizes` so callers always see `KeyError` (figwig
+            raises `ValueError` by default) and `FitStatus.MISSING_CONTIG` is
+            never conflated with `FitStatus.ALL_ZERO` (plan section 10).
         ValueError: If the window is empty or `n_bins` is not positive.
     """
     width = end - start
@@ -254,21 +254,28 @@ def read_binned(
     if contig not in handle.chrom_sizes:
         raise KeyError(contig)
 
+    # For `sum`, uncovered bases, OOB bases and NaN intervals all contribute 0,
+    # so reading with 0.0 directly skips the NaN scan and copyto pass.
+    need_nan = summary != "sum"
+    fill = np.nan if need_nan else 0.0
     per_base = handle.read(
         [contig],
         [start],
         width,
         n_jobs=1,  # one window per call: threads cannot help and cost startup
-        missing=np.nan,  # uncovered must stay distinguishable from a 0 interval
-        oob=np.nan,  # past the contig end is uncovered, not zero
+        missing=fill,  # uncovered must stay distinguishable from a 0 interval unless summing
+        oob=fill,  # past the contig end is uncovered (0 for sum)
     )[0]
+    assert isinstance(per_base, np.ndarray)
     # Magnitude per base, before summarizing: after it, a conventionally
     # negative minus-strand file had `min` and `max` swapped.
     np.abs(per_base, out=per_base)
-    return _summarize_bins(per_base, n_bins, summary)
+    return _summarize_bins(per_base, n_bins, summary, has_nan=need_nan)
 
 
-def _summarize_bins(per_base: np.ndarray, n_bins: int, summary: Summary) -> np.ndarray:
+def _summarize_bins(
+    per_base: np.ndarray, n_bins: int, summary: Summary, *, has_nan: bool = True
+) -> np.ndarray:
     """Summarize per-base values (``NaN`` = uncovered) into `n_bins` bins.
 
     `per_base` is figwig's float32 output and is overwritten: uncovered bases
@@ -280,10 +287,8 @@ def _summarize_bins(per_base: np.ndarray, n_bins: int, summary: Summary) -> np.n
     if width % n_bins == 0:
         # The common case -- every design window is a whole number of bins --
         # is a reshape, with no index arithmetic to get wrong.
-        return _summarize_rows(per_base.reshape(n_bins, width // n_bins), summary)
+        return _summarize_rows(per_base.reshape(n_bins, width // n_bins), summary, has_nan=has_nan)
 
-    uncovered = np.isnan(per_base)
-    per_base[uncovered] = 0.0
     edges = (np.arange(n_bins + 1, dtype=np.int64) * width) // n_bins
     lengths = np.diff(edges)
     nonempty = lengths > 0
@@ -294,6 +299,11 @@ def _summarize_bins(per_base: np.ndarray, n_bins: int, summary: Summary) -> np.n
         out[nonempty] = ufunc.reduceat(array, starts)
         return out
 
+    if not has_nan and summary == "sum":
+        return reduce_bins(np.add, per_base.astype(np.float64), 0.0)
+
+    uncovered = np.isnan(per_base)
+    per_base[uncovered] = 0.0
     n = lengths - reduce_bins(np.add, uncovered.astype(np.int64), 0)
     sums = reduce_bins(np.add, per_base.astype(np.float64), 0.0)
     if summary == "sum":
@@ -312,12 +322,18 @@ def _summarize_bins(per_base: np.ndarray, n_bins: int, summary: Summary) -> np.n
     return np.sqrt(np.divide(squares, n - 1, out=np.zeros(n_bins), where=n > 1))
 
 
-def _summarize_rows(rows: np.ndarray, summary: Summary) -> np.ndarray:
+def _summarize_rows(
+    rows: np.ndarray, summary: Summary, *, take_abs: bool = False, has_nan: bool = True
+) -> np.ndarray:
     """Summarize each row of a 2-D per-base array (``NaN`` = uncovered).
 
     One row is one bin. Used both for a single whole-bin window and for every
     bin of a batched tile read at once. `rows` is overwritten.
     """
+    if take_abs:
+        np.abs(rows, out=rows)
+    if not has_nan and summary == "sum":
+        return rows.sum(axis=1, dtype=np.float64)
     n_rows, width = rows.shape
     uncovered = np.isnan(rows)
     np.copyto(rows, 0.0, where=uncovered)  # unlike rows[mask] = 0, releases the GIL
@@ -403,6 +419,9 @@ def read_loci_binned(
     n_tiles = 0
     pool = ThreadPoolExecutor(n_jobs) if n_jobs > 1 else None
 
+    need_nan = summary != "sum"
+    fill = np.nan if need_nan else 0.0
+
     def flush() -> None:
         tiles_per = [-(-windows[i][2] // TILE_BINS) for i in chunk]
         contigs = np.repeat([windows[i][0] for i in chunk], tiles_per)
@@ -412,17 +431,24 @@ def read_loci_binned(
                 for i, k in zip(chunk, tiles_per, strict=True)
             ]
         )
-        per_base = reader.read(contigs, starts, tile, n_jobs=n_jobs, missing=np.nan, oob=np.nan)
-        np.abs(per_base, out=per_base)  # magnitude per base, as in `read_binned`
+        per_base = reader.read(contigs, starts, tile, n_jobs=n_jobs, missing=fill, oob=fill)
+        assert isinstance(per_base, np.ndarray)
         rows = per_base.reshape(-1, bin_size)
         # Binning a chunk costs about as much as reading it, single-threaded;
         # NumPy releases the GIL in these reductions, so split the rows across
-        # the same number of threads figwig used.
+        # the same number of threads figwig used (including per-base abs).
         blocks = np.array_split(rows, min(n_jobs, len(rows)))
         if pool is None:
-            parts = [_summarize_rows(block, summary) for block in blocks]
+            parts = [
+                _summarize_rows(block, summary, take_abs=True, has_nan=need_nan) for block in blocks
+            ]
         else:
-            parts = list(pool.map(lambda block: _summarize_rows(block, summary), blocks))
+            parts = list(
+                pool.map(
+                    lambda block: _summarize_rows(block, summary, take_abs=True, has_nan=need_nan),
+                    blocks,
+                )
+            )
         binned = np.concatenate(parts)
         first = 0
         for i, k in zip(chunk, tiles_per, strict=True):
@@ -584,8 +610,8 @@ def count_sample(
             "reader": "figwig",
             "tile_bases": TILE_BINS * bin_size,
             "reader_settings": {
-                "missing": "nan",
-                "oob": "nan",
+                "missing": "0.0" if summary == "sum" else "nan",
+                "oob": "0.0" if summary == "sum" else "nan",
                 "uncovered": "excluded from every summary; empty bin = 0",
             },
         },

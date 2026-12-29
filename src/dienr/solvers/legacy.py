@@ -186,7 +186,7 @@ def _value_and_grad(
 
 def _fit_single_model(
     models: np.ndarray, observed: np.ndarray, transform: Transform, log_offset: float = LOG_OFFSET
-) -> tuple[np.ndarray, float, int, bool, str]:
+) -> tuple[np.ndarray, float, float, int, bool, str]:
     """Fit a locus that has exactly one model, without the general optimizer.
 
     Profiling showed that on a median realistic locus (64 bins, 1 model) about
@@ -196,43 +196,91 @@ def _fit_single_model(
 
     For the identity transform the minimizer is available in closed form: the
     objective is a nonnegative-constrained one-dimensional least squares, so
-    ``a = max(0, m . y / m . m)``. For the log transform the objective is
-    one-dimensional and convex but has no closed form, so a bounded scalar
-    search is used, which is still far cheaper than L-BFGS-B.
+    ``a = max(0, m . y / m . m)``. For the log transform on a constant-weight
+    column (every default binary design), ``log(c a + eps)`` is identical
+    across all supported bins, so the minimizer is also closed form:
+    ``a = max(0, (exp(mean(log(y_S + eps))) - eps) / c)``. Non-constant single
+    columns (shape profiles, run-on tails) fall back to a bounded 1-D scalar
+    search over supported bins only.
 
     Returns:
-        ``(abundance, objective, iterations, converged, message)``.
+        ``(abundance, objective, gradient_norm, iterations, converged, message)``.
     """
     column = models[:, 0]
     denominator = float(column @ column)
     if denominator <= 0:  # pragma: no cover - caller checks model support first
-        return np.zeros(1), float("nan"), 0, False, "model has no support"
+        return np.zeros(1), float("nan"), float("nan"), 0, False, "model has no support"
 
     if transform == "identity":
         value = max(0.0, float(column @ observed) / denominator)
         estimate = np.array([value])
+        residual = observed - value * column
         return (
             estimate,
-            objective(estimate, models, observed, transform, log_offset=log_offset),
+            float(residual @ residual),
+            abs(-2.0 * float(column @ residual)),
             1,
             True,
             "closed-form nonnegative least squares",
         )
 
-    # Bracket the search using the identity-transform solution, which is the
-    # right order of magnitude, then widen generously.
+    support = column != 0.0
+    vals = column[support]
+    y_s = observed[support]
+    c = float(vals[0])
+    if c > 0.0 and np.all(vals == c) and np.all(y_s + log_offset > 0.0):
+        z_s = np.log(y_s + log_offset)
+        estimate_val = max(0.0, (float(np.exp(float(z_s.mean()))) - log_offset) / c)
+        if np.isfinite(estimate_val) and estimate_val <= _FREE_UPPER:
+            estimate = np.array([estimate_val])
+            pred_shifted = c * estimate_val + log_offset
+            diff_s = z_s - np.log(pred_shifted)
+            obj = float(diff_s @ diff_s)
+            if not support.all():
+                diff_off = np.log(observed[~support] + log_offset) - np.log(log_offset)
+                obj += float(diff_off @ diff_off)
+            grad_norm = abs(-2.0 * c * float(diff_s.sum()) / pred_shifted)
+            return (
+                estimate,
+                obj,
+                grad_norm,
+                1,
+                True,
+                "closed-form single-model log least squares",
+            )
+
+    # Non-constant single column: bracket using the identity-transform solution
+    # and minimize over supported bins without computing a discarded gradient.
     scale = max(1.0, float(column @ observed) / denominator)
-    fused = _value_and_grad(models, observed, transform, log_offset)
+    z_s = np.log(y_s + log_offset)
+    off_const = 0.0
+    if not support.all():
+        diff_off = np.log(observed[~support] + log_offset) - np.log(log_offset)
+        off_const = float(diff_off @ diff_off)
+    scratch = np.empty(vals.size)
+
+    def scalar_obj(a: float) -> float:
+        np.multiply(vals, a, out=scratch)
+        np.add(scratch, log_offset, out=scratch)
+        np.log(scratch, out=scratch)
+        np.subtract(z_s, scratch, out=scratch)
+        return float(scratch @ scratch)
+
     result = optimize.minimize_scalar(
-        lambda a: fused(np.array([a]))[0],
-        bounds=(0.0, scale * 1e3),
+        scalar_obj,
+        bounds=(0.0, min(scale * 1e3, _FREE_UPPER)),
         method="bounded",
         options={"xatol": 1e-10},
     )
-    estimate = np.array([max(0.0, float(result.x))])
+    estimate_val = max(0.0, float(result.x))
+    estimate = np.array([estimate_val])
+    pred_s = vals * estimate_val + log_offset
+    diff_s = z_s - np.log(pred_s)
+    grad_norm = abs(-2.0 * float(vals @ (diff_s / pred_s)))
     return (
         estimate,
-        float(result.fun),
+        float(result.fun) + off_const,
+        grad_norm,
         int(result.nit),
         bool(result.success),
         str(result.message),
@@ -339,11 +387,8 @@ def fit_locus(
         )
 
     if n_models == 1 and not pinned[0] and initial is None:
-        estimate, value, iterations, converged, message = _fit_single_model(
+        estimate, value, gradient_norm, iterations, converged, message = _fit_single_model(
             models, observed, transform, log_offset
-        )
-        gradient_norm = float(
-            np.abs(gradient(estimate, models, observed, transform, log_offset=log_offset)).max()
         )
         return LocusFit(
             abundance=estimate,

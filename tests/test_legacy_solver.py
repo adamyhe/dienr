@@ -379,3 +379,36 @@ def test_default_log_offset_is_the_published_one(two_model_design):
 def test_log_offset_must_be_positive(two_model_design):
     with pytest.raises(ValueError, match="log_offset"):
         fit_locus(two_model_design, np.ones(6), log_offset=0.0)
+
+
+@pytest.mark.parametrize("kind", ["binary", "scaled", "graded"])
+@pytest.mark.parametrize("offset", [LOG_OFFSET, 1.0])
+def test_single_model_log_fast_path_matches_general_optimizer(kind, offset):
+    """Constant-weight closed form and graded scalar search must match L-BFGS-B."""
+    rng = np.random.default_rng(19)
+    col = np.ones((80, 1))
+    col[:5] = 0.0
+    col[-5:] = 0.0
+    if kind == "scaled":
+        col *= 2.5
+    elif kind == "graded":
+        col[5:75, 0] = np.linspace(3.5, 0.4, 70)
+    observed = rng.poisson(np.maximum(col[:, 0] * 1.5, 0.05)).astype(np.float64) / 10.0
+    observed[:5] = 0.0
+    observed[-5:] = 0.2  # nonzero signal in an off-support bin contributes to objective
+
+    fast = fit_locus(col, observed, transform="log", log_offset=offset)
+    padded = np.hstack([col, col])
+    general = fit_locus(
+        padded, observed, transform="log", inactive=np.array([False, True]), log_offset=offset
+    )
+
+    assert fast.status is FitStatus.OK
+    if kind in ("binary", "scaled"):
+        assert fast.message == "closed-form single-model log least squares"
+    np.testing.assert_allclose(fast.abundance[0], general.abundance[0], rtol=1e-5, atol=1e-7)
+    assert fast.objective == pytest.approx(general.objective, rel=1e-7)
+    expected_grad = float(
+        np.abs(gradient(fast.abundance, col, observed, "log", log_offset=offset)).max()
+    )
+    assert fast.gradient_norm == pytest.approx(expected_grad, rel=1e-7, abs=1e-10)

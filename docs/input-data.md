@@ -63,7 +63,7 @@ sample,sample.-.bw,sample.+.bw
 ```
 
 Note that figwig's `--opposite_strand` flag does **nothing** without
-`--mate_pairs` (as of figwig 0.3.0), so it can't do this swap for you.
+`--mate_pairs` (as of figwig 0.4.0), so it can't do this swap for you.
 
 For paired-end data, look up which mate your kit puts on the RNA 3′ end and
 check figwig's `--mate_pairs`, `--rna5` and `--opposite_strand` options. Then
