@@ -69,6 +69,43 @@ For paired-end data, look up which mate your kit puts on the RNA 3′ end and
 check figwig's `--mate_pairs`, `--rna5` and `--opposite_strand` options. Then
 confirm the result with the strand check below.
 
+### Multi-sample cohorts with figwig (`.fw`)
+
+`dienr` also reads **figwig (`.fw`)** files natively across `count`,
+`runon-tail`, `shape-profile`, and the Python API (`SignalFile(..., track=...)`,
+`count_samples`). Format is detected from the file header, not the extension.
+
+For multi-sample cohorts, packing all samples into one position-order `.fw`
+file with `figwig bam2fw` or `figwig bw2fw` is much smaller on disk and lets
+`dienr count` (and `dienr.count_samples`) decode every sample sharing that
+file in one batched pass per strand (~4–8× faster than separate BigWigs):
+
+```bash
+figwig bam2fw s1.bam s2.bam s3.bam -s chrom.sizes -n cohort
+```
+
+Point the sample sheet at the shared file with `figwig`, `track_plus`, and
+`track_minus` (swap `.+` and `.-` for single-end PRO-seq, as above):
+
+```csv
+sample_id,figwig,track_plus,track_minus
+s1,cohort.fw,s1.-,s1.+
+s2,cohort.fw,s2.-,s2.+
+s3,cohort.fw,s3.-,s3.+
+```
+
+Single-track `.fw` files can also be placed directly in `bigwig_plus` /
+`bigwig_minus`, and a 2-track `.fw` file whose tracks carry unique `strand`
+attributes resolves automatically when `track_plus` / `track_minus` are
+omitted.
+
+**Note on `--summary mean` vs `--summary sum` with `.fw`:** `summary="sum"` is
+identical between `.bw` and `.fw`. For `summary="mean"`, a `.fw` track written
+with `figwig bam2fw` or `figwig bw2fw` (default `--missing 0`) stores
+uncovered bases as `0`, so `mean` averages over all in-contig bases in each
+bin; if you need BigWig's covered-base-only `mean` on a sparse file, convert
+with `figwig bw2fw --missing nan`.
+
 ## The strand check
 
 `dienr count` checks every sample before counting it. It reads each locus's

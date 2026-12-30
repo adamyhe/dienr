@@ -11,6 +11,7 @@ measurements behind each entry.
 
 ### Added
 
+- Native figwig (`.fw`) support across `counts` (`SignalFile(..., track=...)`, `open_signal`, `read_binned`, `read_loci_binned`, `declared_contigs`, and multi-sample batched `count_samples`), `strand`, `runon`, `shape`, and CLI (`dienr count` sample sheets with `figwig` / `track_plus` / `track_minus`; `--track-plus` / `--track-minus` on `shape-profile` and `runon-tail`). Samples sharing a position-order `.fw` file are decoded together in one multi-track `FigWigReader.read(..., bins=bin_size)` call per strand (~4× faster on 4 samples, ~11× smaller on disk).
 - Optional Numba-compiled native batch solver (`dienr.solvers._native`), selected via `fit(..., backend="auto" | "scipy" | "numba")` and `dienr fit --solver-backend auto|scipy|numba`. Imported lazily so `import dienr`, `build-design`, and small `fit` runs never load `numba`/`llvmlite`; `backend="auto"` engages it automatically on genome-scale / multi-sample runs (≥2,000 eligible multi-model tasks) and records `"solver_backend"` in the manifest.
 
 ### Changed

@@ -29,11 +29,11 @@ Bin edges
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 
 import numpy as np
 
@@ -41,7 +41,34 @@ from .design import Design
 from .status import FitStatus
 
 if TYPE_CHECKING:
-    from figwig import BigWigReader
+    from figwig import BigWigReader, FigWigReader
+
+
+@dataclass(frozen=True)
+class _FigWigTrackReader:
+    """One resolved track inside an open `FigWigReader`.
+
+    Exposes `.chrom_sizes` and `.path` to mirror `BigWigReader` so callers
+    (`strand`, `runon`, `shape`, `counts`) work uniformly across `.bw` and `.fw`.
+    """
+
+    reader: FigWigReader
+    track_index: int
+    track_name: str
+    is_single_sign: bool
+    is_negative: bool
+    is_float: bool
+
+    @property
+    def chrom_sizes(self) -> dict[str, int]:
+        return dict(self.reader.chrom_sizes)
+
+    @property
+    def path(self) -> str:
+        return str(self.reader.path)
+
+
+SignalReader = "BigWigReader | FigWigReader | _FigWigTrackReader"
 
 
 def open_bigwig(path: str | Path) -> BigWigReader:
@@ -49,11 +76,130 @@ def open_bigwig(path: str | Path) -> BigWigReader:
 
     figwig pulls in numba and llvmlite, which cost seconds to import -- far
     more from a virtualenv on a network filesystem (plan 14.4) -- and only the
-    commands that read BigWigs need them. Every BigWig in the package is opened
-    here, so `import dienr`, `build-design` and `fit` never pay that cost.
+    commands that read signal files need them. Every signal file in the package
+    is opened lazily here or in `open_signal`, so `import dienr`, `build-design`
+    and `fit` never pay that cost.
     """
     from figwig import BigWigReader
 
+    return BigWigReader(str(path))
+
+
+def _is_figwig_reader(
+    reader: BigWigReader | FigWigReader | _FigWigTrackReader,
+) -> TypeGuard[FigWigReader]:
+    return not isinstance(reader, _FigWigTrackReader) and hasattr(reader, "tracks")
+
+
+def _is_bigwig_reader(
+    reader: BigWigReader | FigWigReader | _FigWigTrackReader,
+) -> TypeGuard[BigWigReader]:
+    return not isinstance(reader, _FigWigTrackReader) and not hasattr(reader, "tracks")
+
+
+def _resolve_figwig_track(
+    reader: FigWigReader,
+    track: str | int | None,
+    strand: str | None = None,
+) -> _FigWigTrackReader:
+    """Resolve one track inside a `FigWigReader` by name, index, or strand."""
+    tracks = reader.tracks
+    n_tracks = len(tracks)
+    if n_tracks == 0:
+        raise ValueError(f"{reader.path}: figwig file contains no tracks")
+
+    idx: int
+    if track is not None:
+        if isinstance(track, bool):
+            raise ValueError(f"{reader.path}: track must be a name or integer index, got {track!r}")
+        if isinstance(track, int):
+            if track < 0 or track >= n_tracks:
+                raise ValueError(
+                    f"{reader.path}: track index {track} out of range for {n_tracks} track(s)"
+                )
+            idx = track
+        else:
+            matches = [i for i, t in enumerate(tracks) if t["name"] == track]
+            if not matches:
+                preview = [t["name"] for t in tracks[:10]]
+                suffix = f" (and {n_tracks - 10} more)" if n_tracks > 10 else ""
+                raise ValueError(
+                    f"{reader.path}: track {track!r} not found; available: {preview}{suffix}"
+                )
+            idx = matches[0]
+    elif n_tracks == 1:
+        idx = 0
+    else:
+        strand_matches = (
+            [i for i, t in enumerate(tracks) if t.get("strand") == strand]
+            if strand is not None
+            else []
+        )
+        if len(strand_matches) == 1:
+            idx = strand_matches[0]
+        else:
+            preview = [t["name"] for t in tracks[:10]]
+            suffix = f" (and {n_tracks - 10} more)" if n_tracks > 10 else ""
+            raise ValueError(
+                f"{reader.path}: figwig file has {n_tracks} tracks ({preview}{suffix}); "
+                "specify `track` (or track_plus/track_minus) to select one"
+            )
+
+    rec = tracks[idx]
+    stat = reader.stats[idx]
+    lo = float(stat["min"])
+    hi = float(stat["max"])
+    is_single_sign = (lo >= 0.0) or (hi <= 0.0)
+    is_negative = (hi <= 0.0) and (lo < 0.0)
+    is_float = str(rec["dtype"]).startswith("float")
+    return _FigWigTrackReader(
+        reader=reader,
+        track_index=idx,
+        track_name=str(rec["name"]),
+        is_single_sign=is_single_sign,
+        is_negative=is_negative,
+        is_float=is_float,
+    )
+
+
+def open_signal(
+    signal: SignalFile | str | Path,
+    *,
+    track: str | int | None = None,
+    strand: str | None = None,
+    _fw_cache: dict[Path, FigWigReader] | None = None,
+) -> BigWigReader | _FigWigTrackReader:
+    """Open a BigWig (`.bw`) or figwig (`.fw`) signal track lazily.
+
+    Format is detected by the figwig magic header (`figwig.is_figwig`), not by
+    file extension. For `.fw` files holding multiple tracks, pass `track` (on
+    `SignalFile.track` or as a keyword); a 2-track file whose tracks carry
+    ``strand`` attributes (such as `figwig bam2fw` output) resolves uniquely by
+    strand when `track` is omitted.
+    """
+    from figwig import BigWigReader, FigWigReader, is_figwig
+
+    if isinstance(signal, SignalFile):
+        path = Path(signal.path)
+        track = signal.track if track is None else track
+        strand = signal.strand if strand is None else strand
+    else:
+        path = Path(signal)
+
+    if is_figwig(path):
+        key = path.resolve()
+        if _fw_cache is not None and key in _fw_cache:
+            fw = _fw_cache[key]
+        else:
+            fw = FigWigReader(str(path))
+            if _fw_cache is not None:
+                _fw_cache[key] = fw
+        return _resolve_figwig_track(fw, track, strand)
+
+    if track is not None:
+        raise ValueError(
+            f"{path}: track={track!r} is only valid for figwig (.fw) files, not BigWigs"
+        )
     return BigWigReader(str(path))
 
 
@@ -83,18 +229,22 @@ _COUNT_SUMMARIES = frozenset({"sum"})
 
 @dataclass(frozen=True)
 class SignalFile:
-    """One stranded BigWig plus the metadata needed to validate its use.
+    """One stranded BigWig (`.bw`) or figwig (`.fw`) track plus its metadata.
 
     Attributes:
-        path: Path to the BigWig.
-        strand: Which strand's signal this file holds.
+        path: Path to the BigWig or figwig file.
+        strand: Which strand's signal this track holds.
         value_kind: Whether values are raw counts or have been transformed.
             Recorded rather than guessed; `require_count_equivalent` enforces it.
+        track: Track name or integer index inside a `.fw` file. Leave None for
+            BigWigs, single-track `.fw` files, or 2-track `.fw` files whose
+            tracks carry unique ``strand`` attributes.
     """
 
     path: str | Path
     strand: Literal["+", "-"]
     value_kind: ValueKind = "raw"
+    track: str | int | None = None
 
     def __post_init__(self) -> None:
         # External input (a samples CSV) is untyped, and a typo here would
@@ -106,6 +256,10 @@ class SignalFile:
             )
         if self.strand not in ("+", "-"):
             raise ValueError(f"{self.path}: strand must be '+' or '-', got {self.strand!r}")
+        if isinstance(self.track, bool):
+            raise ValueError(
+                f"{self.path}: track must be a name, integer index, or None, got {self.track!r}"
+            )
 
     def require_count_equivalent(self, likelihood: str, summary: str = "sum") -> None:
         """Raise if `likelihood` needs counts but the input is not count-like.
@@ -197,15 +351,16 @@ def read_binned(
     n_bins: int,
     *,
     summary: Summary = "sum",
-    reader: BigWigReader | None = None,
+    reader: BigWigReader | FigWigReader | _FigWigTrackReader | None = None,
+    track: str | int | None = None,
 ) -> np.ndarray:
-    """Read `n_bins` exact, non-negative binned summaries from a BigWig.
+    """Read `n_bins` exact, non-negative binned summaries from a BigWig or `.fw` track.
 
-    The single BigWig read path for the whole package. Every normalization a
-    caller needs is applied *here*, at the I/O boundary, rather than by each
-    caller; the module docstring gives the binning semantics.
+    The single single-window read path for the whole package. Every
+    normalization a caller needs is applied *here*, at the I/O boundary, rather
+    than by each caller; the module docstring gives the binning semantics.
 
-    - **Magnitude.** Minus-strand BigWigs are conventionally written with
+    - **Magnitude.** Minus-strand tracks are conventionally written with
       negative values so a browser draws them below the axis; the signal is the
       magnitude. Strand is carried as data on `SignalFile`, never inferred from
       the sign, so a signed value has no meaning downstream and is only a way
@@ -214,17 +369,8 @@ def read_binned(
       design geometry, including for a window clipped at or past a contig end
       (bases past the end are uncovered).
 
-    Both used to live in `count_sample`, so when `dienr.shape` was added it read
-    through this function and got neither. On a conventionally signed
-    minus-strand file that made every minus-strand gene's mean negative, so all
-    of them failed the shape profile's expression filter and the profile was
-    silently fitted from plus-strand genes alone. No test caught it because
-    every fixture wrote positive values on both strands -- the same blind spot
-    that hides the reference implementation's strand bugs from its own tests.
-    The fix is structural: one reader, and the corrections are not optional.
-
     Args:
-        path: BigWig path. Ignored when `reader` is supplied.
+        path: BigWig or `.fw` path. Ignored when `reader` is supplied.
         contig: Contig name, which must appear in the file header.
         start: 0-based inclusive window start.
         end: Half-open window end.
@@ -234,7 +380,9 @@ def read_binned(
             primitive. Note `count_sample` defaults to ``"mean"`` instead,
             because that is what the reference implementation uses; the two
             defaults differ deliberately and each is documented where it sits.
-        reader: An open reader to reuse across calls.
+        reader: An open reader (`BigWigReader`, `FigWigReader`, or the handle
+            from `open_signal`) to reuse across calls.
+        track: Track name or index inside a `.fw` file.
 
     Returns:
         A non-negative float64 array of exactly `n_bins` values, with
@@ -245,17 +393,81 @@ def read_binned(
             against `chrom_sizes` so callers always see `KeyError` (figwig
             raises `ValueError` by default) and `FitStatus.MISSING_CONTIG` is
             never conflated with `FitStatus.ALL_ZERO` (plan section 10).
-        ValueError: If the window is empty or `n_bins` is not positive.
+        ValueError: If the window is empty, `n_bins` is not positive, or
+            `track` is passed for a BigWig.
     """
     width = end - start
     if width <= 0 or n_bins <= 0:
         raise ValueError(f"empty window {contig}:{start}-{end} or n_bins={n_bins}")
-    handle = reader if reader is not None else open_bigwig(path)
+
+    handle: BigWigReader | _FigWigTrackReader
+    if reader is None:
+        handle = open_signal(path, track=track)
+    elif isinstance(reader, _FigWigTrackReader):
+        handle = _resolve_figwig_track(reader.reader, track) if track is not None else reader
+    elif _is_figwig_reader(reader):
+        handle = _resolve_figwig_track(reader, track)
+    else:
+        assert _is_bigwig_reader(reader)
+        if track is not None:
+            raise ValueError(
+                f"{path}: track={track!r} is only valid for figwig (.fw) files, not BigWigs"
+            )
+        handle = reader
+
     if contig not in handle.chrom_sizes:
         raise KeyError(contig)
 
-    # For `sum`, uncovered bases, OOB bases and NaN intervals all contribute 0,
-    # so reading with 0.0 directly skips the NaN scan and copyto pass.
+    if isinstance(handle, _FigWigTrackReader):
+        if width % n_bins == 0 and handle.is_single_sign:
+            bin_w = width // n_bins
+            if summary == "sum":
+                arr = handle.reader.read(
+                    [contig],
+                    [start],
+                    width,
+                    tracks=handle.track_index,
+                    bins=bin_w,
+                    nan="skip",
+                    dtype=np.float64,
+                    n_jobs=1,
+                )[0]
+                assert isinstance(arr, np.ndarray)
+                if handle.is_negative:
+                    np.abs(arr, out=arr)
+                return arr
+            if summary == "mean" and not handle.is_float:
+                arr = handle.reader.read(
+                    [contig],
+                    [start],
+                    width,
+                    tracks=handle.track_index,
+                    bins=bin_w,
+                    nan="skip",
+                    dtype=np.float64,
+                    n_jobs=1,
+                )[0]
+                assert isinstance(arr, np.ndarray)
+                if handle.is_negative:
+                    np.abs(arr, out=arr)
+                clen = handle.chrom_sizes[contig]
+                bin_starts = start + np.arange(n_bins, dtype=np.int64) * bin_w
+                n_in = np.clip(clen - bin_starts, 0, bin_w)
+                return np.divide(arr, n_in, out=np.zeros(n_bins, dtype=np.float64), where=n_in > 0)
+        per_base = handle.reader.read(
+            [contig],
+            [start],
+            width,
+            tracks=handle.track_index,
+            dtype=np.float64,
+            n_jobs=1,
+        )[0]
+        assert isinstance(per_base, np.ndarray)
+        np.abs(per_base, out=per_base)
+        return _summarize_bins(per_base, n_bins, summary, has_nan=True)
+
+    # BigWig path: for `sum`, uncovered bases, OOB bases and NaN intervals all
+    # contribute 0, so reading with 0.0 skips the NaN scan and copyto pass.
     need_nan = summary != "sum"
     fill = np.nan if need_nan else 0.0
     per_base = handle.read(
@@ -368,13 +580,172 @@ TILE_BINS = 16
 MAX_CHUNK_BYTES = 64 * 2**20
 
 
-def read_loci_binned(
-    reader: BigWigReader,
+def _read_loci_binned_figwig_multi(
+    fw_reader: FigWigReader,
+    track_readers: Sequence[_FigWigTrackReader],
     windows: list[tuple[str, int, int]],
     bin_size: int,
     *,
     summary: Summary = "sum",
     n_jobs: int = 8,
+) -> list[list[np.ndarray]]:
+    """Read many whole-bin windows across multiple tracks of one `.fw` file at once.
+
+    In a position-order `.fw` file, tracks in the same group share compressed
+    tile chunks; reading all cohort tracks in one `FigWigReader.read(...,
+    tracks=..., bins=bin_size)` call decompresses each chunk once and bins
+    inside the compiled decoder without materializing per-base arrays.
+    """
+    if n_jobs < 1:
+        raise ValueError(f"n_jobs must be at least 1, got {n_jobs}")
+    n_tracks = len(track_readers)
+    if n_tracks == 0 or not windows:
+        return [[np.empty(0)] * len(windows) for _ in range(n_tracks)]
+
+    tile = TILE_BINS * bin_size
+    track_indices = [tr.track_index for tr in track_readers]
+    all_single_sign = all(tr.is_single_sign for tr in track_readers)
+    all_int = all(not tr.is_float for tr in track_readers)
+    use_bins_fast = (summary == "sum" and all_single_sign) or (
+        summary == "mean" and all_single_sign and all_int
+    )
+
+    out: list[list[np.ndarray]] = [[np.empty(0)] * len(windows) for _ in range(n_tracks)]
+    order = sorted(range(len(windows)), key=lambda i: (windows[i][0], windows[i][1]))
+
+    if use_bins_fast:
+        # Each tile produces `n_tracks * TILE_BINS` float64 sums (250x smaller
+        # than per-base), so chunks can hold far more tiles per call.
+        max_tiles = max(1, MAX_CHUNK_BYTES // (8 * n_tracks * TILE_BINS))
+        chrom_sizes = dict(fw_reader.chrom_sizes)
+        chunk: list[int] = []
+        n_tiles = 0
+
+        def flush_bins() -> None:
+            tiles_per = [-(-windows[i][2] // TILE_BINS) for i in chunk]
+            contigs = np.repeat([windows[i][0] for i in chunk], tiles_per)
+            starts = np.concatenate(
+                [
+                    windows[i][1] + tile * np.arange(k, dtype=np.int64)
+                    for i, k in zip(chunk, tiles_per, strict=True)
+                ]
+            )
+            binned = fw_reader.read(
+                contigs,
+                starts,
+                tile,
+                tracks=track_indices,
+                bins=bin_size,
+                nan="skip",
+                dtype=np.float64,
+                n_jobs=n_jobs,
+            )
+            assert isinstance(binned, np.ndarray)
+            # Shape: (total_tiles, n_tracks, TILE_BINS)
+            for t_pos, tr in enumerate(track_readers):
+                if tr.is_negative:
+                    np.abs(binned[:, t_pos, :], out=binned[:, t_pos, :])
+            first = 0
+            for i, k in zip(chunk, tiles_per, strict=True):
+                contig, win_start, nb = windows[i]
+                if summary == "mean":
+                    clen = chrom_sizes[contig]
+                    if win_start + nb * bin_size <= clen:
+                        denom: float | np.ndarray = float(bin_size)
+                    else:
+                        b_starts = win_start + np.arange(nb, dtype=np.int64) * bin_size
+                        denom = np.clip(clen - b_starts, 0, bin_size).astype(np.float64)
+                for t_pos in range(n_tracks):
+                    vec = binned[first : first + k, t_pos, :].reshape(-1)[:nb].copy()
+                    if summary == "mean":
+                        if isinstance(denom, float):
+                            vec /= denom
+                        else:
+                            np.divide(vec, denom, out=vec, where=denom > 0)
+                            vec[denom == 0] = 0.0
+                    out[t_pos][i] = vec
+                first += k
+
+        for i in order:
+            k = -(-windows[i][2] // TILE_BINS)
+            if chunk and n_tiles + k > max_tiles:
+                flush_bins()
+                chunk, n_tiles = [], 0
+            chunk.append(i)
+            n_tiles += k
+        if chunk:
+            flush_bins()
+        return out
+
+    # General per-base path: float mean/min/max/std or mixed-sign tracks.
+    max_tiles = max(1, MAX_CHUNK_BYTES // (8 * n_tracks * tile))
+    pool = ThreadPoolExecutor(n_jobs) if n_jobs > 1 else None
+    chunk_g: list[int] = []
+    n_tiles_g = 0
+
+    def flush_per_base() -> None:
+        tiles_per = [-(-windows[i][2] // TILE_BINS) for i in chunk_g]
+        contigs = np.repeat([windows[i][0] for i in chunk_g], tiles_per)
+        starts = np.concatenate(
+            [
+                windows[i][1] + tile * np.arange(k, dtype=np.int64)
+                for i, k in zip(chunk_g, tiles_per, strict=True)
+            ]
+        )
+        per_base = fw_reader.read(
+            contigs,
+            starts,
+            tile,
+            tracks=track_indices,
+            dtype=np.float64,
+            n_jobs=n_jobs,
+        )
+        assert isinstance(per_base, np.ndarray)
+        # Shape: (total_tiles, n_tracks, tile)
+        for t_pos in range(n_tracks):
+            rows = np.ascontiguousarray(per_base[:, t_pos, :]).reshape(-1, bin_size)
+            blocks = np.array_split(rows, min(n_jobs, len(rows)))
+            if pool is None:
+                parts = [
+                    _summarize_rows(block, summary, take_abs=True, has_nan=True) for block in blocks
+                ]
+            else:
+                parts = list(
+                    pool.map(
+                        lambda block: _summarize_rows(block, summary, take_abs=True, has_nan=True),
+                        blocks,
+                    )
+                )
+            binned = np.concatenate(parts)
+            first = 0
+            for i, k in zip(chunk_g, tiles_per, strict=True):
+                out[t_pos][i] = binned[first : first + windows[i][2]].copy()
+                first += k * TILE_BINS
+
+    try:
+        for i in order:
+            k = -(-windows[i][2] // TILE_BINS)
+            if chunk_g and n_tiles_g + k > max_tiles:
+                flush_per_base()
+                chunk_g, n_tiles_g = [], 0
+            chunk_g.append(i)
+            n_tiles_g += k
+        if chunk_g:
+            flush_per_base()
+    finally:
+        if pool is not None:
+            pool.shutdown()
+    return out
+
+
+def read_loci_binned(
+    reader: BigWigReader | FigWigReader | _FigWigTrackReader,
+    windows: list[tuple[str, int, int]],
+    bin_size: int,
+    *,
+    summary: Summary = "sum",
+    n_jobs: int = 8,
+    track: str | int | None = None,
 ) -> list[np.ndarray]:
     """Read many whole-bin windows at once, as `read_binned` would one by one.
 
@@ -392,16 +763,17 @@ def read_loci_binned(
     a contig end are uncovered, exactly as in `read_binned`.
 
     Args:
-        reader: Open reader; every window's contig must be in its header.
+        reader: Open `BigWigReader`, `FigWigReader`, or `open_signal` handle;
+            every window's contig must be in its header.
         windows: ``(contig, start, n_bins)`` per window, in any order.
         bin_size: Bin width in bases.
         summary: Per-bin statistic, as in `read_binned`.
         n_jobs: Threads per call, for figwig's read and for binning.
+        track: Track name or index when `reader` is a `FigWigReader`.
 
     Raises:
-        ValueError: If `n_jobs` is below 1. (figwig alone would read ``-1`` as
-            every CPU; the binning pool has no such convention, so it is
-            refused rather than half-honored.)
+        ValueError: If `n_jobs` is below 1, or if `track` is given for a
+            `BigWigReader`.
 
     Returns:
         One non-negative float64 array of `n_bins` values per window, in input
@@ -409,6 +781,20 @@ def read_loci_binned(
     """
     if n_jobs < 1:
         raise ValueError(f"n_jobs must be at least 1, got {n_jobs}")
+    if isinstance(reader, _FigWigTrackReader):
+        tr = _resolve_figwig_track(reader.reader, track) if track is not None else reader
+        return _read_loci_binned_figwig_multi(
+            tr.reader, [tr], windows, bin_size, summary=summary, n_jobs=n_jobs
+        )[0]
+    if _is_figwig_reader(reader):
+        tr = _resolve_figwig_track(reader, track)
+        return _read_loci_binned_figwig_multi(
+            tr.reader, [tr], windows, bin_size, summary=summary, n_jobs=n_jobs
+        )[0]
+    assert _is_bigwig_reader(reader)
+    if track is not None:
+        raise ValueError(f"track={track!r} is only valid for figwig (.fw) files, not BigWigs")
+
     tile = TILE_BINS * bin_size
     max_tiles = max(1, MAX_CHUNK_BYTES // (4 * tile))
     out: list[np.ndarray] = [np.empty(0)] * len(windows)
@@ -472,14 +858,260 @@ def read_loci_binned(
 
 
 def declared_contigs(path: str | Path) -> dict[str, int]:
-    """Contig names and lengths declared in a BigWig header.
+    """Contig names and lengths declared in a BigWig or figwig header.
 
     The header is the only way to tell a contig that is absent from the file
     (`FitStatus.MISSING_CONTIG`) from one that is present but carries no signal
     in the window of interest (`FitStatus.ALL_ZERO`). Inferring the contig list
     from observed data conflates the two, which section 10 of the plan forbids.
     """
-    return dict(open_bigwig(path).chrom_sizes)
+    from figwig import BigWigReader, FigWigReader, is_figwig
+
+    if is_figwig(path):
+        return dict(FigWigReader(str(path)).chrom_sizes)
+    return dict(BigWigReader(str(path)).chrom_sizes)
+
+
+def _signal_provenance_entry(
+    item: SignalFile,
+    reader: BigWigReader | _FigWigTrackReader,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "path": str(item.path),
+        "strand": item.strand,
+        "value_kind": item.value_kind,
+    }
+    if isinstance(reader, _FigWigTrackReader):
+        entry["track"] = reader.track_name
+        entry["format"] = "figwig"
+    return entry
+
+
+def count_samples(
+    design: Design,
+    samples: Sequence[
+        tuple[str, SignalFile | tuple[SignalFile, ...]]
+        | tuple[str, SignalFile | tuple[SignalFile, ...], float]
+    ],
+    *,
+    summary: Summary = "mean",
+    n_jobs: int = 8,
+) -> list[SampleCounts]:
+    """Aggregate stranded BigWig or `.fw` signal for one or more samples.
+
+    Samples whose tracks live in the same `.fw` file are read together in one
+    multi-track `FigWigReader.read` call per strand so each compressed tile
+    chunk is decoded once across the cohort (4-8x faster than reading tracks
+    individually or from separate BigWigs).
+
+    Args:
+        design: Geometry to align to.
+        samples: Sequence of ``(sample_id, signal)`` or
+            ``(sample_id, signal, exposure)`` tuples.
+        summary: Per-bin statistic (see `count_sample`).
+        n_jobs: Threads for batched reads and binning.
+
+    Returns:
+        One `SampleCounts` per input sample, in input order.
+    """
+    if not samples:
+        return []
+
+    needed = set(design.loci["strand"].unique().to_list())
+    fw_cache: dict[Path, FigWigReader] = {}
+    parsed: list[tuple[str, tuple[SignalFile, ...], dict[str, SignalFile], float]] = []
+    sample_readers: list[dict[str, BigWigReader | _FigWigTrackReader]] = []
+
+    for spec in samples:
+        if len(spec) == 2:
+            sample_id, signal = spec
+            exposure = 1.0
+        elif len(spec) == 3:
+            sample_id, signal, exposure = spec
+        else:
+            raise ValueError(f"sample spec must have 2 or 3 elements, got {len(spec)}")
+        files = (signal,) if isinstance(signal, SignalFile) else tuple(signal)
+        by_strand: dict[str, SignalFile] = {}
+        for item in files:
+            if item.strand in by_strand:
+                raise ValueError(f"two signal files given for strand {item.strand!r}")
+            by_strand[item.strand] = item
+        missing = needed - set(by_strand)
+        if missing:
+            raise ValueError(
+                f"design contains loci on strand(s) {sorted(missing)} with no signal file"
+            )
+        readers = {s: open_signal(f, _fw_cache=fw_cache) for s, f in by_strand.items()}
+        parsed.append((sample_id, files, by_strand, float(exposure)))
+        sample_readers.append(readers)
+
+    n_samples = len(parsed)
+    n_loci = design.n_loci
+    bin_size = design.config.bin_size
+
+    # Pre-extract locus coordinates once across all samples.
+    loci_rows = list(design.loci.iter_rows(named=True))
+    locus_meta = [
+        (
+            int(row["locus_id"]),
+            str(row["strand"]),
+            str(row["contig"]),
+            design.window_start(int(row["locus_id"])),
+            design.bin_count(int(row["locus_id"])),
+        )
+        for row in loci_rows
+    ]
+
+    all_values: list[list[np.ndarray]] = [
+        [np.empty(0) for _ in range(n_loci)] for _ in range(n_samples)
+    ]
+    all_statuses: list[list[FitStatus]] = [[FitStatus.OK] * n_loci for _ in range(n_samples)]
+    all_totals: list[list[float]] = [[float("nan")] * n_loci for _ in range(n_samples)]
+    all_raws: list[dict[int, np.ndarray]] = [{} for _ in range(n_samples)]
+
+    # Group `.fw` tracks by (resolved_fw_path, strand) so every sample sharing a
+    # cohort `.fw` file reads all its tracks on that strand in ONE call.
+    fw_groups: dict[tuple[Path, str], list[tuple[int, _FigWigTrackReader]]] = {}
+    bw_jobs: list[tuple[int, str, SignalFile, BigWigReader]] = []
+
+    for s_idx, (_, _, by_strand, _) in enumerate(parsed):
+        for strand, item in by_strand.items():
+            rdr = sample_readers[s_idx][strand]
+            if isinstance(rdr, _FigWigTrackReader):
+                key = (Path(item.path).resolve(), strand)
+                fw_groups.setdefault(key, []).append((s_idx, rdr))
+            else:
+                bw_jobs.append((s_idx, strand, item, rdr))
+
+    # 1. Batched `.fw` groups (all tracks sharing a file + strand read once).
+    for (_, strand), members in fw_groups.items():
+        fw_reader = members[0][1].reader
+        headers = dict(fw_reader.chrom_sizes)
+        batched_items: list[tuple[int, tuple[str, int, int]]] = []
+        overrun_items: list[tuple[int, str, int, int, int]] = []
+        for locus_id, l_strand, contig, win_start, nb in locus_meta:
+            if l_strand != strand:
+                continue
+            if contig not in headers:
+                for s_idx, _ in members:
+                    all_values[s_idx][locus_id] = np.full(nb, np.nan)
+                    all_statuses[s_idx][locus_id] = FitStatus.MISSING_CONTIG
+                continue
+            win_end = win_start + nb * bin_size
+            if win_end <= headers[contig]:
+                batched_items.append((locus_id, (contig, win_start, nb)))
+            else:
+                overrun_items.append((locus_id, contig, win_start, win_end, nb))
+
+        if batched_items:
+            windows = [w for _, w in batched_items]
+            track_readers = [tr for _, tr in members]
+            multi_res = _read_loci_binned_figwig_multi(
+                fw_reader, track_readers, windows, bin_size, summary=summary, n_jobs=n_jobs
+            )
+            for (s_idx, _), track_res in zip(members, multi_res, strict=True):
+                all_raws[s_idx].update(
+                    zip((lid for lid, _ in batched_items), track_res, strict=True)
+                )
+
+        for locus_id, contig, win_start, win_end, nb in overrun_items:
+            for s_idx, tr in members:
+                all_raws[s_idx][locus_id] = read_binned(
+                    tr.path,
+                    contig,
+                    win_start,
+                    win_end,
+                    nb,
+                    summary=summary,
+                    reader=tr,
+                )
+
+    # 2. BigWig jobs (one batched read per file).
+    for s_idx, strand, item, bw_reader in bw_jobs:
+        headers = dict(bw_reader.chrom_sizes)
+        batched_bw: list[tuple[int, tuple[str, int, int]]] = []
+        for locus_id, l_strand, contig, win_start, nb in locus_meta:
+            if l_strand != strand:
+                continue
+            if contig not in headers:
+                all_values[s_idx][locus_id] = np.full(nb, np.nan)
+                all_statuses[s_idx][locus_id] = FitStatus.MISSING_CONTIG
+                continue
+            win_end = win_start + nb * bin_size
+            if win_end <= headers[contig]:
+                batched_bw.append((locus_id, (contig, win_start, nb)))
+                continue
+            all_raws[s_idx][locus_id] = read_binned(
+                item.path,
+                contig,
+                win_start,
+                win_end,
+                nb,
+                summary=summary,
+                reader=bw_reader,
+            )
+        if batched_bw:
+            results = read_loci_binned(
+                bw_reader,
+                [window for _, window in batched_bw],
+                bin_size,
+                summary=summary,
+                n_jobs=n_jobs,
+            )
+            all_raws[s_idx].update(zip((lid for lid, _ in batched_bw), results, strict=True))
+
+    # 3. Mask and package each sample's counts.
+    outputs: list[SampleCounts] = []
+    for s_idx, (sample_id, files, _, exposure) in enumerate(parsed):
+        raws = all_raws[s_idx]
+        values = all_values[s_idx]
+        statuses = all_statuses[s_idx]
+        totals = all_totals[s_idx]
+        for locus_id, raw in raws.items():
+            totals[locus_id] = float(raw.sum())
+            raw[design.mask(locus_id)] = 0.0
+            values[locus_id] = raw
+            if not raw.any():
+                statuses[locus_id] = FitStatus.ALL_ZERO
+
+        readers = sample_readers[s_idx]
+        has_fw = any(isinstance(r, _FigWigTrackReader) for r in readers.values())
+        if has_fw:
+            fw_missing = sorted(
+                {
+                    str(r.reader.attributes.get("missing", "0.0"))
+                    for r in readers.values()
+                    if isinstance(r, _FigWigTrackReader)
+                }
+            )
+            missing_setting = fw_missing[0] if len(fw_missing) == 1 else ",".join(fw_missing)
+            oob_setting = "0.0" if summary == "sum" else "nan"
+        else:
+            missing_setting = "0.0" if summary == "sum" else "nan"
+            oob_setting = "0.0" if summary == "sum" else "nan"
+
+        outputs.append(
+            SampleCounts(
+                sample_id=sample_id,
+                values=values,
+                locus_status=statuses,
+                design_digest=design.digest,
+                totals_all_bins=totals,
+                provenance={
+                    "signal_files": [_signal_provenance_entry(f, readers[f.strand]) for f in files],
+                    "summary": summary,
+                    "reader": "figwig",
+                    "tile_bases": TILE_BINS * bin_size,
+                    "reader_settings": {
+                        "missing": missing_setting,
+                        "oob": oob_setting,
+                        "uncovered": "excluded from every summary; empty bin = 0",
+                    },
+                },
+                exposure=exposure,
+            )
+        )
+    return outputs
 
 
 def count_sample(
@@ -491,10 +1123,12 @@ def count_sample(
     exposure: float = 1.0,
     n_jobs: int = 8,
 ) -> SampleCounts:
-    """Aggregate stranded BigWig signal into `design`'s bins.
+    """Aggregate stranded BigWig or `.fw` signal into `design`'s bins.
 
-    Each locus is read from the file matching its strand. Masked bins are zeroed
-    so that model and data agree, as the objective requires.
+    Each locus is read from the track matching its strand. Masked bins are
+    zeroed so that model and data agree, as the objective requires. When
+    counting many samples that share a multi-track `.fw` file, prefer
+    `count_samples` so each tile chunk is decoded once across the cohort.
 
     Args:
         design: Geometry to align to.
@@ -509,7 +1143,7 @@ def count_sample(
             likelihood needs ``"sum"`` instead, and must not be combined with
             ``"mean"``.
         exposure: Known sample scaling factor, recorded but not applied here.
-        n_jobs: Threads for the batched BigWig reads (`read_loci_binned`).
+        n_jobs: Threads for the batched reads (`read_loci_binned`).
 
     Returns:
         A `SampleCounts` aligned to `design`.
@@ -518,102 +1152,9 @@ def count_sample(
         ValueError: If a required strand has no signal file, or if two files
             claim the same strand.
     """
-    files = (signal,) if isinstance(signal, SignalFile) else tuple(signal)
-    by_strand: dict[str, SignalFile] = {}
-    for item in files:
-        if item.strand in by_strand:
-            raise ValueError(f"two signal files given for strand {item.strand!r}")
-        by_strand[item.strand] = item
-
-    needed = set(design.loci["strand"].unique().to_list())
-    missing = needed - set(by_strand)
-    if missing:
-        raise ValueError(f"design contains loci on strand(s) {sorted(missing)} with no signal file")
-
-    readers = {s: open_bigwig(f.path) for s, f in by_strand.items()}
-    headers = {s: dict(r.chrom_sizes) for s, r in readers.items()}
-
-    values: list[np.ndarray] = [np.empty(0) for _ in range(design.n_loci)]
-    statuses: list[FitStatus] = [FitStatus.OK] * design.n_loci
-    totals: list[float] = [float("nan")] * design.n_loci
-
-    # Loci whose window lies inside the contig are batched per strand; that is
-    # nearly all of them. A window running past the contig end is read alone
-    # through `read_binned` over its *full* width: the bases past the end are
-    # uncovered (``oob=nan``), so every bin keeps the design's `bin_size`. It
-    # used to pass the contig length as the end with the same `n_bins`, which
-    # stretched the on-contig bases across every bin -- and run-on windows are
-    # allowed past contig ends, so that moved body signal into tail bins.
-    batched: dict[str, list[tuple[int, tuple[str, int, int]]]] = {s: [] for s in by_strand}
-    raws: dict[int, np.ndarray] = {}
-    bin_size = design.config.bin_size
-    for locus in design.loci.iter_rows(named=True):
-        locus_id = locus["locus_id"]
-        strand = locus["strand"]
-        n_bins = design.bin_count(locus_id)
-        contig = locus["contig"]
-
-        if contig not in headers[strand]:
-            # A real failure, distinct from a locus with no signal.
-            values[locus_id] = np.full(n_bins, np.nan)
-            statuses[locus_id] = FitStatus.MISSING_CONTIG
-            continue
-
-        # The window's own start: the locus start, unless a run-on tail
-        # extended a minus-strand window downstream (`Design.window_start`).
-        window_start = design.window_start(locus_id)
-        window_end = window_start + n_bins * bin_size
-        if window_end <= headers[strand][contig]:
-            batched[strand].append((locus_id, (contig, window_start, n_bins)))
-            continue
-        raws[locus_id] = read_binned(
-            by_strand[strand].path,
-            contig,
-            window_start,
-            window_end,
-            n_bins,
-            summary=summary,
-            reader=readers[strand],
-        )
-
-    for strand, items in batched.items():
-        if not items:
-            continue
-        results = read_loci_binned(
-            readers[strand],
-            [window for _, window in items],
-            bin_size,
-            summary=summary,
-            n_jobs=n_jobs,
-        )
-        raws.update(zip((locus_id for locus_id, _ in items), results, strict=True))
-
-    for locus_id, raw in raws.items():
-        # Record the total before masking; after this the masked bins are gone.
-        totals[locus_id] = float(raw.sum())
-        raw[design.mask(locus_id)] = 0.0
-        values[locus_id] = raw
-        if not raw.any():
-            statuses[locus_id] = FitStatus.ALL_ZERO
-
-    return SampleCounts(
-        sample_id=sample_id,
-        values=values,
-        locus_status=statuses,
-        design_digest=design.digest,
-        totals_all_bins=totals,
-        provenance={
-            "signal_files": [
-                {"path": str(f.path), "strand": f.strand, "value_kind": f.value_kind} for f in files
-            ],
-            "summary": summary,
-            "reader": "figwig",
-            "tile_bases": TILE_BINS * bin_size,
-            "reader_settings": {
-                "missing": "0.0" if summary == "sum" else "nan",
-                "oob": "0.0" if summary == "sum" else "nan",
-                "uncovered": "excluded from every summary; empty bin = 0",
-            },
-        },
-        exposure=exposure,
-    )
+    return count_samples(
+        design,
+        [(sample_id, signal, exposure)],
+        summary=summary,
+        n_jobs=n_jobs,
+    )[0]

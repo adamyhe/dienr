@@ -30,7 +30,7 @@ from typing import Literal
 
 import numpy as np
 
-from .counts import SignalFile, open_bigwig, read_loci_binned
+from .counts import SignalFile, open_signal, read_loci_binned
 from .design import Design
 
 Verdict = Literal["ok", "low", "swapped", "insufficient"]
@@ -122,7 +122,7 @@ def check_strand_orientation(
     by_strand: dict[str, SignalFile] = {item.strand: item for item in signal}
     if len(signal) != 2 or set(by_strand) != {"+", "-"}:
         raise ValueError("the strand check needs exactly one plus and one minus signal file")
-    readers = {strand: open_bigwig(item.path) for strand, item in by_strand.items()}
+    readers = {strand: open_signal(item) for strand, item in by_strand.items()}
     headers = {strand: dict(reader.chrom_sizes) for strand, reader in readers.items()}
 
     candidates = _single_strand_loci(design)

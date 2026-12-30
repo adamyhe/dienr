@@ -48,7 +48,7 @@ import numpy as np
 import polars as pl
 
 from .annotation import Annotation
-from .counts import SignalFile, open_bigwig, read_loci_binned
+from .counts import SignalFile, open_signal, read_loci_binned
 from .design import (
     Design,
     DesignTableAccumulator,
@@ -229,7 +229,7 @@ def fit_runon_tail(
         genes = candidates.filter(pl.col("strand") == strand)
         if not len(genes):
             continue
-        reader = open_bigwig(item.path)
+        reader = open_signal(item)
         sizes = reader.chrom_sizes
         tails: list[tuple[str, int, int]] = []
         bodies: list[tuple[str, int, int]] = []

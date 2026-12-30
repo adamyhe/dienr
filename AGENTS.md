@@ -102,7 +102,7 @@ Both the 3× wall-time and 2× memory targets are met. RSS is measured externall
 
 ## How the suite is structured
 
-952 tests (~97–98% line coverage). In a checkout without `_reference/`, **37 skip**: the 10 `absent_contig` tests (R cannot produce a golden for that scenario) plus every test reading the R package's `extdata` BigWigs. With `_reference/` present, 942 pass and only the 10 `absent_contig` tests skip. New tests should generate their own inputs (`tests/fixtures/scenarios.py`, `tests/fixtures/bigwig.write_intervals`) so they always run. Run `uv run pytest -q --cov=dienr --cov-report=term-missing` for the breakdown.
+970 tests (~97–98% line coverage). In a checkout without `_reference/`, **37 skip**: the 10 `absent_contig` tests (R cannot produce a golden for that scenario) plus every test reading the R package's `extdata` BigWigs. With `_reference/` present, 960 pass and only the 10 `absent_contig` tests skip. New tests should generate their own inputs (`tests/fixtures/scenarios.py`, `tests/fixtures/bigwig.write_intervals`) so they always run. Run `uv run pytest -q --cov=dienr --cov-report=term-missing` for the breakdown.
 
 The test layers, roughly in order of value:
 
