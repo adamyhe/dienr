@@ -217,6 +217,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     fit_parser.add_argument(
+        "--solver-backend",
+        choices=("auto", "scipy", "numba"),
+        default="auto",
+        help=(
+            "multi-model solver backend (default: auto, which uses the compiled "
+            "Numba Projected-Newton loop for genome-scale batches and SciPy "
+            "L-BFGS-B for small runs)"
+        ),
+    )
+    fit_parser.add_argument(
         "--likelihood",
         choices=("legacy", "poisson", "quasi_poisson"),
         default="legacy",
@@ -742,6 +752,7 @@ def cmd_fit(args: argparse.Namespace) -> int:
         blas_threads=args.blas_threads,
         n_jobs=args.jobs,
         log_offset=args.log_offset,
+        backend=args.solver_backend,
     )
     result.write(args.output)
     return _report(result, args.max_failure_fraction)

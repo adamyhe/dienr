@@ -9,15 +9,20 @@ measurements behind each entry.
 
 ## [Unreleased]
 
+### Added
+
+- Optional Numba-compiled native batch solver (`dienr.solvers._native`), selected via `fit(..., backend="auto" | "scipy" | "numba")` and `dienr fit --solver-backend auto|scipy|numba`. Imported lazily so `import dienr`, `build-design`, and small `fit` runs never load `numba`/`llvmlite`; `backend="auto"` engages it automatically on genome-scale / multi-sample runs (≥2,000 eligible multi-model tasks) and records `"solver_backend"` in the manifest.
+
 ### Changed
 
 - Bumped `figwig` dependency to `>=0.4.0,<0.5`.
 
 ### Performance
 
+- Numba-compiled Bertsekas Projected Newton batch solvers (legacy `log`, legacy `identity`, and Poisson/quasi-Poisson with exposure, background, and penalties), O(n_bins) row-run compression, zero-GIL parallel conditioning (`assess_batch`) and Fisher standard errors (`standard_errors_batch`), plus single-pass `PackedDesign` sharing across samples and passes and vectorized `collect_results` (**5.7–14.0×** faster end-to-end fitting on 10k-locus / 26.5k-model benchmarks, 0 worse objectives, all 12 R parity scenarios passing).
 - Closed-form single-model solver for the default legacy `log` objective on constant-weight columns (exact global minimizer, eliminating per-locus `minimize_scalar` searches).
 - $O(n_{\text{tx}})$ endpoint geometry, row-major equivalence collapsing, and columnar Polars table assembly in `build_design` and `apply_runon_tail` (~2.4× faster, bit-identical).
-- Columnar `collect_results` with a single `M @ a` per legacy locus (computed on workers during parallel fits), 1-model norm fast path in `diagnostics.assess`, single-interior fast path and interior-only Fisher block in `inference.standard_errors`, preallocated objective buffer in `_lbfgsb`, unit-exposure fast path in `poisson._value_and_grad`, and per-thread `abs` + NaN-free `sum` reads in `counts.py` (~1.55× faster legacy log fits, ~1.2–1.3× faster Poisson/quasi-Poisson fits, ~1.3× faster `sum` counting).
+- Vectorized `collect_results` with a single `M @ a` per legacy locus (computed on workers during parallel fits), 1-model norm fast path in `diagnostics.assess`, single-interior fast path and interior-only Fisher block in `inference.standard_errors`, preallocated objective buffer in `_lbfgsb`, unit-exposure fast path in `poisson._value_and_grad`, and per-thread `abs` + NaN-free `sum` reads in `counts.py` (~1.55× faster legacy log fits, ~1.2–1.3× faster Poisson/quasi-Poisson fits, ~1.3× faster `sum` counting).
 
 ## [0.2.0] — 2026-11-16
 
