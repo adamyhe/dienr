@@ -20,7 +20,7 @@ scenario against DENR at commit `09d6cde`. Where it departs, it's on purpose.
 | Likelihoods | least squares (`log` or `identity`) | the same (default), plus experimental `poisson`, `quasi_poisson` and `--log-offset` |
 | Read-through past the PAS | not modelled | the same by default; an experimental [run-on tail](runon-tails.md) |
 | Signal formats | BigWig only | BigWig (`.bw`) and multi-sample figwig (`.fw`) cohorts |
-| Speed and memory | baseline | 14.5× faster and 8–9× less peak memory on the R-parity benchmarks; in 0.3.0, a 4-sample whole-genome K562 cohort counts and fits in ~5 s with `.fw` + the Numba batch solver (**5–11×** faster fitting than SciPy L-BFGS-B) |
+| Speed and memory | baseline | on whole-genome K562 PRO-seq (18,967 loci, 68,575 models, same node): **28×** faster with `.bw` (**33×** with `.fw`, **51–74×** faster fitting) and **2.8×** less peak RAM (1.3 vs 3.7 GB) for 1 sample; 4 samples count + fit in **5.1–5.8 s** with cohort `.fw` + Numba (**7–10×** faster than `dienr 0.1.0`/`0.2.0`) |
 
 ## "Counts" are densities in both
 

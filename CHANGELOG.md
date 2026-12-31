@@ -28,6 +28,7 @@ preserved.
 
 ### Performance
 
+- Whole-genome K562 PRO-seq benchmark vs R DENR 1.0.0 and prior `dienr` releases (18,967 protein-coding loci, 68,575 models, same Xeon node, §14.8): **28× faster** than R DENR with `.bw` (**33×** with `.fw`, **51–74×** faster fitting, **2.8×** less peak RAM) on 1 sample; **7.3–8.0× faster** than `dienr 0.2.0` (**7.8–10.1×** faster than `0.1.0`) on 4-sample `count` + `fit` (`5.1–5.8 s` with cohort `.fw` + Numba).
 - Numba-compiled Bertsekas Projected Newton batch solvers (legacy `log`, legacy `identity`, and Poisson/quasi-Poisson with exposure, background, and penalties), O(n_bins) row-run compression, zero-GIL parallel conditioning (`assess_batch`) and Fisher standard errors (`standard_errors_batch`), plus single-pass `PackedDesign` sharing across samples and passes and vectorized `collect_results` (**5.7–14.0×** faster end-to-end fitting on 10k-locus / 26.5k-model benchmarks, 0 worse objectives, all 12 R parity scenarios passing).
 - Closed-form single-model solver for the default legacy `log` objective on constant-weight columns (exact global minimizer, eliminating per-locus `minimize_scalar` searches).
 - $O(n_{\text{tx}})$ endpoint geometry, row-major equivalence collapsing, and columnar Polars table assembly in `build_design` and `apply_runon_tail` (~2.4× faster, bit-identical).
