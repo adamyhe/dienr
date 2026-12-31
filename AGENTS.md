@@ -105,7 +105,7 @@ Original §14.2 synthetic benchmarks (macOS arm64, 3 samples, `n_jobs=1`, `0.1.0
 
 ## How the suite is structured
 
-970 tests (~97–98% line coverage). In a checkout without `_reference/`, **37 skip**: the 10 `absent_contig` tests (R cannot produce a golden for that scenario) plus every test reading the R package's `extdata` BigWigs. With `_reference/` present, 960 pass and only the 10 `absent_contig` tests skip. New tests should generate their own inputs (`tests/fixtures/scenarios.py`, `tests/fixtures/bigwig.write_intervals`) so they always run. Run `uv run pytest -q --cov=dienr --cov-report=term-missing` for the breakdown.
+970 tests (~95% line / 93% branch+line coverage combined, measuring `_native.py` under `NUMBA_DISABLE_JIT=1` since `coverage.py` cannot trace compiled `@njit` bodies). In a checkout without `_reference/`, **37 skip**: the 10 `absent_contig` tests (R cannot produce a golden for that scenario) plus every test reading the R package's `extdata` BigWigs. With `_reference/` present, 960 pass and only the 10 `absent_contig` tests skip. New tests should generate their own inputs (`tests/fixtures/scenarios.py`, `tests/fixtures/bigwig.write_intervals`) so they always run. Run `uv run pytest -q --cov=dienr --cov-report=term-missing` for the breakdown.
 
 The test layers, roughly in order of value:
 
