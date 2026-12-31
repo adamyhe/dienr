@@ -46,7 +46,8 @@ normalizes; this table holds factors from an explicit normalization step.
 
 `schema_version`, `dienr_version`, `annotation_digest`, `design_digest`,
 `shape_digest`, `runon_digest`, bin size, distance, masking, `bin_operation`,
-`n_loci`, `samples`, plus the fit's likelihood and penalty settings.
+`n_loci`, `samples`, plus the fit's likelihood, `solver_backend`, and penalty
+settings.
 
 ## Design and counts directories
 

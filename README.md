@@ -88,9 +88,9 @@ is the binding design spec and the record of every validation experiment. See
 ## Status
 
 The DENR pipeline is complete, with R parity in its default mode; the
-experimental options above are implemented and tested. Input is BigWig only, by
-design ([input data](docs/input-data.md)). Not yet written: normalization
-factors, multi-sample group penalties.
+experimental options above are implemented and tested. Input is BigWig (`.bw`)
+or figwig (`.fw`) only, by design ([input data](docs/input-data.md)). Not yet
+written: normalization factors, multi-sample group penalties.
 Validation so far is the DENR authors' simulator plus one real dataset (K562
 PRO-seq).
 
