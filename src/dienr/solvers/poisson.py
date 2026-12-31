@@ -130,6 +130,10 @@ def _value_and_grad(
     exposure: Exposure,
     penalty: Penalty,
     pinned: np.ndarray | None = None,
+    *,
+    usable: np.ndarray | None = None,
+    scale: np.ndarray | None = None,
+    offset: np.ndarray | None = None,
 ):
     """Fused objective and gradient, sharing one ``M a`` product per call.
 
@@ -137,25 +141,49 @@ def _value_and_grad(
     point, and computing them separately doubles the matrix-vector work.
     """
     n_bins = models.shape[0]
-    scale = exposure.scale(n_bins)
-    offset = exposure.offset(n_bins)
+    unit_exposure = (
+        exposure.bin_exposure is None
+        and exposure.sample_scale == 1.0
+        and exposure.background is None
+    )
 
     # The usable mask is folded into precomputed vectors rather than applied by
     # boolean indexing per call. Fancy indexing allocates, and this closure is
     # the single largest cost in a Poisson fit.
-    keep = usable_bins(models, exposure, pinned).astype(np.float64)
-    scale_keep = scale * keep
+    keep_mask = usable if usable is not None else usable_bins(models, exposure, pinned)
+    keep = keep_mask.astype(np.float64)
     observed_keep = observed * keep
-    observed_scaled = observed_keep * scale
 
     mu = np.empty(n_bins)
     weight = np.empty(n_bins)
     scratch = np.empty(n_bins)
 
+    if unit_exposure:
+
+        def fused_unit(abundance: np.ndarray) -> tuple[float, np.ndarray]:
+            np.matmul(models, abundance, out=mu)
+            np.maximum(mu, MU_FLOOR, out=mu)
+            np.log(mu, out=scratch)
+            value = float(keep @ mu - observed_keep @ scratch)
+            np.divide(observed_keep, mu, out=weight)
+            np.subtract(keep, weight, out=weight)
+            grad = models.T @ weight
+            if penalty.is_active:
+                value += penalty.value(abundance)
+                grad += penalty.gradient(abundance)
+            return value, grad
+
+        return fused_unit
+
+    scale_arr = scale if scale is not None else exposure.scale(n_bins)
+    offset_arr = offset if offset is not None else exposure.offset(n_bins)
+    scale_keep = scale_arr * keep
+    observed_scaled = observed_keep * scale_arr
+
     def fused(abundance: np.ndarray) -> tuple[float, np.ndarray]:
         np.matmul(models, abundance, out=mu)
-        np.multiply(mu, scale, out=mu)
-        np.add(mu, offset, out=mu)
+        np.multiply(mu, scale_arr, out=mu)
+        np.add(mu, offset_arr, out=mu)
         np.maximum(mu, MU_FLOOR, out=mu)
 
         # sum over usable bins of (mu - y log mu); the log is finite everywhere
@@ -211,6 +239,13 @@ def _fit_single_model(
     mu = estimate * exposure_col
     value = float(mu.sum() - y @ np.log(mu))
     grad = float(exposure_mass - (y * exposure_col) @ (1.0 / mu))
+    # Fitted signal is 0 outside usable bins (no background, one free model),
+    # so fitted_total and RSS follow directly without a second matmul.
+    residual_u = y - mu
+    rss = float(residual_u @ residual_u)
+    if not usable.all():
+        y_off = observed[~usable]
+        rss += float(y_off @ y_off)
     return LocusFit(
         abundance=np.array([estimate]),
         status=FitStatus.OK,
@@ -219,6 +254,8 @@ def _fit_single_model(
         iterations=1,
         converged=True,
         message="closed-form single-model Poisson MLE",
+        fitted_total=float(mu.sum()),
+        residual_sum_of_squares=rss,
     )
 
 
@@ -448,7 +485,16 @@ def _fit_locus(
     start[pinned] = 0.0
     upper = np.where(pinned, _INACTIVE_UPPER, _FREE_UPPER)
 
-    fused = _value_and_grad(models, observed, exposure, penalty, pinned)
+    fused = _value_and_grad(
+        models,
+        observed,
+        exposure,
+        penalty,
+        pinned,
+        usable=usable,
+        scale=scale,
+        offset=offset,
+    )
     driven = fused
     if unit != 1.0:
         # Optimize b = a * unit, so the problem L-BFGS-B sees is O(1) whatever

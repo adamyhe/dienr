@@ -1271,6 +1271,81 @@ quasi-Poisson -- is the correctness fixes' own work plus the standard-error
 pass's recomputation. **Lesson: when the call counts don't change and time
 does, look at order before overhead.**
 
+### 14.8 Pure-Python speedups, full-loop Numba solver, and native `.fw` cohort counting (December 2026)
+
+Three layers of acceleration landed for 0.3.0, measured on the same node
+(Intel Xeon E5-2620 v4 @ 2.10 GHz, 32 CPUs; Python 3.13.13, figwig 0.4.0,
+numba 0.68.1) using K562 PRO-seq (GEO `GSE96869`, 0 min rep1/rep2 + 10 min
+rep1/rep2 = 4 samples) and Ensembl GRCh37.87:
+
+1. **Pure-Python/NumPy speedups (R-parity preserved, bit-identical where applicable).**
+   - Closed-form single-model legacy `log` solver on constant-weight columns
+     (`a* = max(0, (exp(mean(log(y_S + eps))) - eps) / c)`), eliminating
+     per-locus `minimize_scalar` searches.
+   - `build_design` and `apply_runon_tail`: O(n_tx) endpoint geometry,
+     row-major `(n_tx, n_bins)` collapse reusing `.tobytes()` in `model_id`,
+     and columnar Polars table assembly (**2.4× faster**, bit-identical).
+   - `solvers/_lbfgsb`: preallocated 0-D scalar objective buffer; `poisson`:
+     unit-exposure fast path and single-model `fitted_total`/`rss`;
+     `diagnostics.assess`: 1-model norm shortcut; `inference.standard_errors`:
+     1-model / 1-interior closed forms and interior-only Fisher block;
+     `results.collect_results`: vectorized columnar assembly reusing
+     `design.model_table` directly; `counts.py`: per-thread `np.abs` and
+     NaN-free `sum` reads.
+2. **Full-loop Numba native batch solver (`solvers/_native.py`), superseding §14.1/§14.3's closure-only JIT verdict.**
+   - §14.1 and §14.3 declined JIT-compiling *only* the inner objective closure
+     inside Python L-BFGS-B (~1.2× end-to-end, 3× slower at 4000×30 vs BLAS).
+     Moving the entire multi-locus optimization loop (Bertsekas two-metric
+     Projected Newton + adaptive LM-damped Cholesky), O(n_bins) row-run
+     compression, conditioning (`assess_batch`), and Fisher standard errors
+     (`standard_errors_batch`) into `@njit(parallel=True, cache=True)` — all
+     sharing one `PackedDesign` buffer packed once per `fit()` — removes
+     Python<->Fortran callbacks, process-pool pickling, and GIL contention,
+     while shrinking 50–9,000-bin piecewise-constant loci to <= 2k runs.
+   - Imported lazily from `pipeline.py` so `import dienr`, `build-design`, and
+     small `fit` runs never pay Numba's ~1.5 s cold import/cache load. Selected
+     via `fit(..., backend="auto" | "scipy" | "numba")` / `--solver-backend`;
+     `backend="auto"` engages it at >= 2,000 eligible multi-model tasks. Any
+     stalled, invalid, or `k > 64` locus falls back cleanly to `_lbfgsb`.
+   - Passes all 12/12 R parity scenarios and 38 dedicated equivalence tests.
+3. **Native figwig (`.fw`) support and multi-sample batched counting (`counts.py`, `cli.py`).**
+   - Bumped `figwig` to `>=0.4.0,<0.5` and added `.fw` support across `counts`
+     (`SignalFile.track`, `open_signal`, `count_samples`), `strand`, `runon`,
+     `shape`, and CLI (`figwig`/`track_plus`/`track_minus` CSV columns,
+     `--track-plus`/`--track-minus`).
+   - Uses `FigWigReader.read(..., bins=bin_size, nan="skip", dtype=np.float64)`
+     for single-sign tracks (verified via `reader.stats`, negating negative
+     minus-strand tracks with `np.abs`), avoiding per-base array allocation.
+   - Position-order `.fw` files store track groups together in shared tile
+     chunks: reading 1 track at a time is slower than BigWig (0.88× on
+     synthetic 4-sample benchmarks), whereas `count_samples` batches all
+     samples sharing a `.fw` file per strand into one multi-track read.
+
+**Real-data K562 benchmarks (Xeon E5-2620 v4, Ensembl GRCh37.87 `chr1–22, X`):**
+Protein-coding: 81,579 tx -> 18,967 loci, 68,575 models (`build_design` 2.96 s).
+All transcripts: 195,586 tx -> 46,994 loci, 171,122 models (`build_design` 6.10 s).
+
+| counting (`n_jobs=8`) | 8× `.bw` (440.7 MB) | cohort `.fw` (94.9 MB, 4.64× smaller) | speedup |
+|---|---:|---:|---:|
+| 1 sample, protein-coding, `sum` / `mean` | 1.64 s / 2.17 s | **0.96 s / 0.94 s** | **1.71× / 2.31×** |
+| 4 samples, protein-coding, `sum` / `mean` | 6.27 s / 8.82 s | **2.30 s / 2.36 s** | **2.73× / 3.74×** |
+| 1 sample, all transcripts (46,994 loci), `sum` | 2.99 s | **1.45 s** | **2.06×** |
+
+`max |bw - fw| = 0.0e+00` across all 4 samples × 18,967 loci for `summary="sum"`.
+
+| fitting (protein-coding, 18,967 loci) | `scipy` | `numba` | speedup | parity vs `scipy` |
+|---|---:|---:|---:|---|
+| 1 sample, legacy `log`, 1 / 4 / 8 jobs | 16.84 / 5.30 / 3.38 s | **1.55 / 1.00 / 1.09 s** | **10.9× / 5.3× / 3.1×** | 215 loci better, 2 worse*, `r=0.9975` |
+| 1 sample, quasi-Poisson, 1 / 4 / 8 jobs | 13.85 / 5.39 / 3.78 s | **1.29 / 0.94 / 0.91 s** | **10.7× / 5.7× / 4.2×** | **0 worse**, 698 models better, `φ=5.2434/5.2429` |
+| 4 samples, legacy `log`, 4 / 8 jobs | 17.68 / 10.51 s | **3.36 / 3.33 s** | **5.3× / 3.2×** | 8,077 models better, 81 worse*, `r=0.9979` |
+| 4 samples, quasi-Poisson, 4 / 8 jobs | 18.52 / 12.71 s | **2.67 / 2.51 s** | **6.9× / 5.1×** | **0 worse**, 3,193 models better, `φ=5.4008/5.4003` |
+| all-tx (46,994 loci) 1s, legacy / qP, 8 jobs | 6.81 / 7.94 s | **2.80 / 2.22 s** | **2.4× / 3.6×** | qP: **0 worse**, 2,769 models better |
+
+*Legacy `log` is non-convex; the 2 of 18,967 loci where `scipy` had a lower
+objective differed by 0.3–0.6% between distinct boundary local minima. Combined
+4-sample `count` + `fit` (quasi-Poisson, 4 fit / 8 count threads): **24.79 s
+(`.bw` + `scipy`) -> 4.97 s (`.fw` + `numba`, 5.0× faster)**.
+
 ## 15. Normalization and downstream inference
 
 Fitting and between-sample normalization must be separate operations.

@@ -71,6 +71,7 @@ def _workspace(n: int, m: int) -> dict[str, np.ndarray]:
             "upp": np.zeros(n, dtype=np.float64),
             "nbd": np.zeros(n, dtype=int_dtype),
             "g": np.zeros(n, dtype=np.float64),
+            "f": np.zeros((), dtype=np.float64),
             "wa": np.zeros(2 * m * n + 5 * n + 11 * m * m + 8 * m, dtype=np.float64),
             "iwa": np.zeros(3 * n, dtype=int_dtype),
             "task": np.zeros(2, dtype=int_dtype),
@@ -85,7 +86,7 @@ def _workspace(n: int, m: int) -> dict[str, np.ndarray]:
         # Reused arrays must be cleared: setulb reads its own state back out of
         # wa/iwa/isave/dsave, so leftovers from a previous problem would seed
         # the Hessian approximation with someone else's curvature.
-        for key in ("wa", "iwa", "task", "ln_task", "lsave", "isave", "dsave", "g"):
+        for key in ("wa", "iwa", "task", "ln_task", "lsave", "isave", "dsave", "g", "f"):
             cached[key][...] = 0
     return cached
 
@@ -126,7 +127,7 @@ def minimize_bounded(
     space["nbd"][:] = 2
 
     g = space["g"]
-    f = np.array(0.0, dtype=np.float64)
+    f = space["f"]
     task = space["task"]
 
     iterations = 0
@@ -154,7 +155,7 @@ def minimize_bounded(
         code = task[0]
         if code == _TASK_NEED_FG:
             value, gradient = value_and_grad(x)
-            f = np.array(value, dtype=np.float64)
+            f[()] = value
             g[:] = gradient
             evaluations += 1
         elif code == _TASK_NEW_ITERATION:

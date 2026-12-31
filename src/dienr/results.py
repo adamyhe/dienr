@@ -336,7 +336,7 @@ def collect_results(
         ValueError: If a sample's counts were built against a different design,
             or if its fit list does not cover every locus.
     """
-    from .diagnostics import assess, residual_sum_of_squares
+    from .diagnostics import assess
 
     if conditioning is None:
         conditioning = (
@@ -349,20 +349,8 @@ def collect_results(
             f"conditioning covers {len(conditioning)} loci, design has {design.n_loci}"
         )
 
-    abundance_rows: list[dict[str, Any]] = []
-    qc_rows: list[dict[str, Any]] = []
-
-    model_ids = {
-        (row["locus_id"], row["model_index"]): row["model_id"]
-        for row in design.model_table.iter_rows(named=True)
-    }
-    class_sizes = {
-        (row["locus_id"], row["model_index"]): row["equivalence_class_size"]
-        for row in design.model_table.iter_rows(named=True)
-    }
-    locus_names = dict(zip(design.loci["locus_id"], design.loci["locus_name"], strict=True))
-    # Pre-collapse model counts come from the annotation, not the reduced matrix.
-    before_collapse = dict(zip(design.loci["locus_id"], design.loci["n_transcripts"], strict=True))
+    n_loci = design.n_loci
+    n_samples = len(samples)
 
     for counts, fits in samples:
         if counts.design_digest != design.digest:
@@ -370,100 +358,8 @@ def collect_results(
                 f"sample {counts.sample_id!r} was counted against design "
                 f"{counts.design_digest!r}, not {design.digest!r}"
             )
-        if len(fits) != design.n_loci:
-            raise ValueError(
-                f"sample {counts.sample_id!r} has {len(fits)} fits for {design.n_loci} loci"
-            )
-
-        for locus_id, fit in enumerate(fits):
-            models = design.models[locus_id]
-            observed = counts.values[locus_id]
-            locus_conditioning = conditioning[locus_id]
-
-            if is_failure(fit.status):
-                total_fitted = float("nan")
-                rss = float("nan")
-                total_observed = float("nan")
-            else:
-                # A count-likelihood fit reports its own, on the exposure it
-                # was fitted under; otherwise the mean is plain ``M a``. NaN
-                # marks a model with no unmasked bins: its column is zero.
-                estimate = nan_to_zero(fit.abundance)
-                total_fitted = (
-                    fit.fitted_total
-                    if fit.fitted_total is not None
-                    else float((models @ estimate).sum())
-                )
-                rss = (
-                    fit.residual_sum_of_squares
-                    if fit.residual_sum_of_squares is not None
-                    else residual_sum_of_squares(models, estimate, observed)
-                )
-                # Signal in the bins the fit actually used. Masked bins are
-                # already zeroed in `observed`, so this is not locus coverage;
-                # `total_observed_all_bins` alongside it is.
-                total_observed = float(observed.sum())
-
-            qc_rows.append(
-                {
-                    "sample_id": counts.sample_id,
-                    "locus_id": locus_id,
-                    "locus_name": locus_names[locus_id],
-                    "n_bins": locus_conditioning.n_bins,
-                    "n_unmasked_bins": locus_conditioning.n_unmasked_bins,
-                    "n_models_before_collapse": before_collapse[locus_id],
-                    "n_models_after_collapse": locus_conditioning.n_models,
-                    "matrix_rank": locus_conditioning.matrix_rank,
-                    "condition_number": locus_conditioning.condition_number,
-                    "total_observed": total_observed,
-                    "total_observed_all_bins": (
-                        counts.totals_all_bins[locus_id]
-                        if locus_id < len(counts.totals_all_bins)
-                        else float("nan")
-                    ),
-                    "masked_bin_fraction": design.masked_fraction(locus_id),
-                    "total_fitted": total_fitted,
-                    "residual_sum_of_squares": rss,
-                    "gradient_norm": fit.gradient_norm,
-                    "solver_status": _qualified_status(fit.status, locus_conditioning),
-                    "failure_reason": fit.failure_reason,
-                }
-            )
-
-            for model_index, value in enumerate(fit.abundance):
-                key = (locus_id, model_index)
-                abundance_rows.append(
-                    {
-                        "sample_id": counts.sample_id,
-                        "locus_id": locus_id,
-                        "model_id": model_ids[key],
-                        "model_index": model_index,
-                        "abundance_raw": float(value),
-                        # NaN where a Wald error is undefined: a model at the
-                        # nonnegativity boundary, a singular information
-                        # matrix, or a likelihood with no variance model at all
-                        # (the legacy objectives).
-                        "abundance_standard_error": (
-                            float(fit.standard_error[model_index])
-                            if fit.standard_error is not None
-                            else None
-                        ),
-                        "abundance_normalized": None,
-                        "normalization_method": None,
-                        "equivalence_class_size": class_sizes[key],
-                        # The same qualified status as the locus's QC row:
-                        # the raw one said `ok` where QC said `rank_deficient`.
-                        "solver_status": _qualified_status(fit.status, locus_conditioning),
-                        "objective": fit.objective,
-                        # The penalty's share of `objective`; it was hard-coded
-                        # to 0.0 even under ridge or lasso.
-                        "penalty_value": (
-                            float("nan") if is_failure(fit.status) else fit.penalty_value
-                        ),
-                        "iterations": fit.iterations,
-                        "converged": fit.converged,
-                    }
-                )
+        if len(fits) != n_loci:
+            raise ValueError(f"sample {counts.sample_id!r} has {len(fits)} fits for {n_loci} loci")
 
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -478,7 +374,7 @@ def collect_results(
         "mask_start_bins": list(design.config.mask_start_bins),
         "mask_end_bins": list(design.config.mask_end_bins),
         "bin_operation": design.config.bin_operation,
-        "n_loci": design.n_loci,
+        "n_loci": n_loci,
         "samples": [counts.sample_id for counts, _ in samples],
     }
     from . import __version__
@@ -487,16 +383,238 @@ def collect_results(
     if provenance:
         manifest.update(provenance)
 
+    if n_samples == 0 or n_loci == 0:
+        return FitResult(
+            model_abundance=_empty(MODEL_ABUNDANCE_SCHEMA),
+            transcript_model_map=build_transcript_model_map(design),
+            locus_qc=_empty(LOCUS_QC_SCHEMA),
+            normalization_factors=_empty(NORMALIZATION_FACTORS_SCHEMA),
+            provenance=manifest,
+        )
+
+    # Per-design locus columns are identical for every sample; compute once and
+    # tile across samples instead of appending per-locus / per-model in Python.
+    locus_ids_1 = np.arange(n_loci, dtype=np.uint32)
+    locus_names_1 = design.loci["locus_name"].to_list()
+    before_collapse_1 = design.loci["n_transcripts"].to_numpy().astype(np.uint32, copy=False)
+    n_bins_1 = np.fromiter((c.n_bins for c in conditioning), dtype=np.uint32, count=n_loci)
+    n_unmasked_1 = np.fromiter(
+        (c.n_unmasked_bins for c in conditioning), dtype=np.uint32, count=n_loci
+    )
+    n_models_1 = np.fromiter((c.n_models for c in conditioning), dtype=np.uint32, count=n_loci)
+    ranks_1 = np.fromiter((c.matrix_rank for c in conditioning), dtype=np.uint32, count=n_loci)
+    conds_1 = np.fromiter(
+        (c.condition_number for c in conditioning), dtype=np.float64, count=n_loci
+    )
+    masked_frac_1 = np.where(n_bins_1 > 0, (n_bins_1 - n_unmasked_1) / np.maximum(n_bins_1, 1), 0.0)
+
+    n_qc = n_samples * n_loci
+    qc_sample_id: list[str] = []
+    qc_obs = np.empty(n_qc, dtype=np.float64)
+    qc_obs_all = np.empty(n_qc, dtype=np.float64)
+    qc_fitted = np.empty(n_qc, dtype=np.float64)
+    qc_rss = np.empty(n_qc, dtype=np.float64)
+    qc_grad = np.empty(n_qc, dtype=np.float64)
+    qc_status: list[str] = []
+    qc_reason: list[str | None] = []
+
+    qc_obj = np.empty(n_qc, dtype=np.float64)
+    qc_pen = np.empty(n_qc, dtype=np.float64)
+    qc_iters = np.empty(n_qc, dtype=np.uint32)
+    qc_conv = np.empty(n_qc, dtype=np.bool_)
+
+    ab_chunks: list[np.ndarray] = []
+    se_any = False
+    se_all = True
+    se_chunks: list[np.ndarray | None] = []
+    ab_status: list[str] = []
+    ab_counts_per_locus = np.empty(n_qc, dtype=np.int64)
+    ab_sample_id: list[str] = []
+
+    pos = 0
+    for counts, fits in samples:
+        sample_id = counts.sample_id
+        qc_sample_id.extend([sample_id] * n_loci)
+        totals_all = counts.totals_all_bins
+        n_totals = len(totals_all)
+        if n_totals >= n_loci:
+            qc_obs_all[pos : pos + n_loci] = totals_all[:n_loci]
+        else:
+            if n_totals:
+                qc_obs_all[pos : pos + n_totals] = totals_all
+            qc_obs_all[pos + n_totals : pos + n_loci] = np.nan
+
+        sample_ab_rows = 0
+        for locus_id, fit in enumerate(fits):
+            idx = pos + locus_id
+            observed = counts.values[locus_id]
+            locus_conditioning = conditioning[locus_id]
+            failed = is_failure(fit.status)
+
+            if failed:
+                total_fitted = float("nan")
+                rss = float("nan")
+                total_observed = float("nan")
+            else:
+                if fit.fitted_total is not None and fit.residual_sum_of_squares is not None:
+                    total_fitted = fit.fitted_total
+                    rss = fit.residual_sum_of_squares
+                else:
+                    estimate = nan_to_zero(fit.abundance)
+                    predicted = design.models[locus_id] @ estimate
+                    total_fitted = (
+                        fit.fitted_total if fit.fitted_total is not None else float(predicted.sum())
+                    )
+                    if fit.residual_sum_of_squares is not None:
+                        rss = fit.residual_sum_of_squares
+                    else:
+                        residual = observed - predicted
+                        rss = float(residual @ residual)
+                total_observed = float(observed.sum())
+
+            qualified = _qualified_status(fit.status, locus_conditioning)
+            qc_obs[idx] = total_observed
+            qc_fitted[idx] = total_fitted
+            qc_rss[idx] = rss
+            qc_grad[idx] = fit.gradient_norm
+            qc_status.append(qualified)
+            qc_reason.append(fit.failure_reason)
+
+            qc_obj[idx] = fit.objective
+            qc_pen[idx] = float("nan") if failed else fit.penalty_value
+            qc_iters[idx] = fit.iterations
+            qc_conv[idx] = fit.converged
+
+            k_models = fit.abundance.size
+            ab_counts_per_locus[idx] = k_models
+            sample_ab_rows += k_models
+            if k_models:
+                ab_chunks.append(fit.abundance)
+                ab_status.extend([qualified] * k_models)
+                se = fit.standard_error
+                if se is not None:
+                    se_any = True
+                    se_chunks.append(se)
+                else:
+                    se_all = False
+                    se_chunks.append(None)
+
+        ab_sample_id.extend([sample_id] * sample_ab_rows)
+        pos += n_loci
+
+    n_ab = len(ab_sample_id)
+    if n_ab:
+        mt = design.model_table
+        if mt.height == int(n_models_1.sum()) and np.array_equal(
+            ab_counts_per_locus, np.tile(n_models_1, n_samples)
+        ):
+            ab_locus_id_col: Any = (
+                mt["locus_id"] if n_samples == 1 else pl.concat([mt["locus_id"]] * n_samples)
+            )
+            ab_model_id_col: Any = (
+                mt["model_id"] if n_samples == 1 else pl.concat([mt["model_id"]] * n_samples)
+            )
+            ab_model_index_col: Any = (
+                mt["model_index"] if n_samples == 1 else pl.concat([mt["model_index"]] * n_samples)
+            )
+            ab_eq_size_col: Any = (
+                mt["equivalence_class_size"]
+                if n_samples == 1
+                else pl.concat([mt["equivalence_class_size"]] * n_samples)
+            )
+        else:
+            mt_lids = mt["locus_id"].to_numpy()
+            mt_mids = mt["model_id"].to_list()
+            mt_sizes = mt["equivalence_class_size"].to_list()
+            m_first = np.searchsorted(mt_lids, design.loci["locus_id"].to_numpy(), side="left")
+            ab_lid_list: list[int] = []
+            ab_mid_list: list[str] = []
+            ab_mix_list: list[int] = []
+            ab_eq_list: list[int] = []
+            for _, fits in samples:
+                for locus_id, fit in enumerate(fits):
+                    base = int(m_first[locus_id])
+                    for m_i in range(fit.abundance.size):
+                        ab_lid_list.append(locus_id)
+                        ab_mid_list.append(mt_mids[base + m_i])
+                        ab_mix_list.append(m_i)
+                        ab_eq_list.append(mt_sizes[base + m_i])
+            ab_locus_id_col = ab_lid_list
+            ab_model_id_col = ab_mid_list
+            ab_model_index_col = ab_mix_list
+            ab_eq_size_col = ab_eq_list
+
+        ab_raw_col = np.concatenate(ab_chunks)
+        if not se_any:
+            ab_se_col: Any = pl.repeat(None, n_ab, dtype=pl.Float64, eager=True)
+        elif se_all:
+            ab_se_col = np.concatenate([c for c in se_chunks if c is not None])
+        else:
+            ab_se_list: list[float | None] = []
+            for ab_c, se_c in zip(ab_chunks, se_chunks, strict=True):
+                if se_c is not None:
+                    ab_se_list.extend(se_c.tolist())
+                else:
+                    ab_se_list.extend([None] * ab_c.size)
+            ab_se_col = ab_se_list
+
+        model_abundance = pl.DataFrame(
+            {
+                "sample_id": ab_sample_id,
+                "locus_id": ab_locus_id_col,
+                "model_id": ab_model_id_col,
+                "model_index": ab_model_index_col,
+                "abundance_raw": ab_raw_col,
+                "abundance_standard_error": ab_se_col,
+                "abundance_normalized": pl.repeat(None, n_ab, dtype=pl.Float64, eager=True),
+                "normalization_method": pl.repeat(None, n_ab, dtype=pl.String, eager=True),
+                "equivalence_class_size": ab_eq_size_col,
+                "solver_status": ab_status,
+                "objective": np.repeat(qc_obj, ab_counts_per_locus),
+                "penalty_value": np.repeat(qc_pen, ab_counts_per_locus),
+                "iterations": np.repeat(qc_iters, ab_counts_per_locus),
+                "converged": np.repeat(qc_conv, ab_counts_per_locus),
+            },
+            schema=MODEL_ABUNDANCE_SCHEMA,
+        )
+    else:
+        model_abundance = _empty(MODEL_ABUNDANCE_SCHEMA)
+
+    locus_qc = pl.DataFrame(
+        {
+            "sample_id": qc_sample_id,
+            "locus_id": locus_ids_1 if n_samples == 1 else np.tile(locus_ids_1, n_samples),
+            "locus_name": locus_names_1 if n_samples == 1 else locus_names_1 * n_samples,
+            "n_bins": n_bins_1 if n_samples == 1 else np.tile(n_bins_1, n_samples),
+            "n_unmasked_bins": (
+                n_unmasked_1 if n_samples == 1 else np.tile(n_unmasked_1, n_samples)
+            ),
+            "n_models_before_collapse": (
+                before_collapse_1 if n_samples == 1 else np.tile(before_collapse_1, n_samples)
+            ),
+            "n_models_after_collapse": (
+                n_models_1 if n_samples == 1 else np.tile(n_models_1, n_samples)
+            ),
+            "matrix_rank": ranks_1 if n_samples == 1 else np.tile(ranks_1, n_samples),
+            "condition_number": conds_1 if n_samples == 1 else np.tile(conds_1, n_samples),
+            "total_observed": qc_obs,
+            "total_observed_all_bins": qc_obs_all,
+            "masked_bin_fraction": (
+                masked_frac_1 if n_samples == 1 else np.tile(masked_frac_1, n_samples)
+            ),
+            "total_fitted": qc_fitted,
+            "residual_sum_of_squares": qc_rss,
+            "gradient_norm": qc_grad,
+            "solver_status": qc_status,
+            "failure_reason": qc_reason,
+        },
+        schema=LOCUS_QC_SCHEMA,
+    )
+
     return FitResult(
-        model_abundance=(
-            pl.DataFrame(abundance_rows, schema=MODEL_ABUNDANCE_SCHEMA)
-            if abundance_rows
-            else _empty(MODEL_ABUNDANCE_SCHEMA)
-        ),
+        model_abundance=model_abundance,
         transcript_model_map=build_transcript_model_map(design),
-        locus_qc=(
-            pl.DataFrame(qc_rows, schema=LOCUS_QC_SCHEMA) if qc_rows else _empty(LOCUS_QC_SCHEMA)
-        ),
+        locus_qc=locus_qc,
         normalization_factors=_empty(NORMALIZATION_FACTORS_SCHEMA),
         provenance=manifest,
     )

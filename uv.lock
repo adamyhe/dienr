@@ -210,10 +210,11 @@ toml = [
 
 [[package]]
 name = "dienr"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "figwig" },
+    { name = "numba" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "polars" },
@@ -238,7 +239,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "figwig", specifier = ">=0.3,<0.4" },
+    { name = "figwig", specifier = ">=0.4.0,<0.5" },
+    { name = "numba", specifier = ">=0.58" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "polars", specifier = ">=1.34,<3" },
     { name = "polars", extras = ["rtcompat"], marker = "extra == 'compat'", specifier = ">=1.34" },
@@ -258,16 +260,16 @@ dev = [
 
 [[package]]
 name = "figwig"
-version = "0.3.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numba" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8b/ce/e89434f2e78515b68b39d2273222cebc48b3ea807375f460197694004599/figwig-0.3.0.tar.gz", hash = "sha256:84179ca7f0e930da1ecb0abd9b33e20cefeacf08b87f0a3b31de4ccf48c91546", size = 487942, upload-time = "2026-11-08T02:11:29.999Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/75/d6/af6bf1b31834a36ae25f65c5c1691ba5f731c498c8713701032a933c99a2/figwig-0.4.0.tar.gz", hash = "sha256:ed7cf8235a5af4dcdb764a94b2d3f1901c93e868cfad9f76c7b541d9a47cd1b3", size = 683701, upload-time = "2026-12-24T21:09:40.531Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5c/bf/b665b18fd1470d15560a47e3707142fab072cfa74ef15ce714b1cbdf4d2c/figwig-0.3.0-py3-none-any.whl", hash = "sha256:b57ce658867505f69dfa711a886400858adbef1356599de35f13688293a7267b", size = 295743, upload-time = "2026-11-08T02:11:28.61Z" },
+    { url = "https://files.pythonhosted.org/packages/08/4d/4601582290868ebba3188b1ccc175cb514034f547bb906615fb776038be2/figwig-0.4.0-py3-none-any.whl", hash = "sha256:84c1aff07b7552ce6a058df27887c8a5753060360e5ff0ef274964c55e5be3d7", size = 384746, upload-time = "2026-12-24T21:09:39.459Z" },
 ]
 
 [[package]]

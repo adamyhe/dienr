@@ -24,7 +24,7 @@ import polars as pl
 from . import __version__
 from .annotation import Annotation, read_annotation
 from .contigs import ContigMap, check_stranded_contigs, rename_contigs
-from .counts import VALUE_KINDS, SignalFile, count_sample, declared_contigs
+from .counts import VALUE_KINDS, SignalFile, count_samples, declared_contigs
 from .design import Design, build_design
 from .pipeline import fit, status_report
 from .results import FitResult
@@ -138,14 +138,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_design_options(design)
 
-    count = subparsers.add_parser("count", help="aggregate stranded BigWig signal into bins")
+    count = subparsers.add_parser(
+        "count", help="aggregate stranded BigWig or figwig (.fw) signal into bins"
+    )
     count.add_argument("--design", required=True, type=Path, help="design directory")
     count.add_argument(
         "--samples",
         required=True,
         type=Path,
-        help="CSV with columns sample_id, bigwig_plus, bigwig_minus "
-        "and optionally value_kind and exposure",
+        help="CSV with sample_id plus either (bigwig_plus, bigwig_minus) or figwig, "
+        "and optionally track_plus, track_minus, value_kind, exposure",
     )
     count.add_argument("--output", required=True, type=Path)
     count.add_argument(
@@ -217,6 +219,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     fit_parser.add_argument(
+        "--solver-backend",
+        choices=("auto", "scipy", "numba"),
+        default="auto",
+        help=(
+            "multi-model solver backend (default: auto, which uses the compiled "
+            "Numba Projected-Newton loop for genome-scale batches and SciPy "
+            "L-BFGS-B for small runs)"
+        ),
+    )
+    fit_parser.add_argument(
         "--likelihood",
         choices=("legacy", "poisson", "quasi_poisson"),
         default="legacy",
@@ -266,11 +278,13 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         type=Path,
         help=(
-            "minus-strand BigWig. Required, and genuinely used: the R "
+            "minus-strand BigWig or figwig (.fw). Required, and genuinely used: the R "
             "reference reads minus-strand genes from the plus file, which "
             "leaves most training curves empty and the profile flat"
         ),
     )
+    shape.add_argument("--track-plus", default=None, help="track name inside a .fw plus file")
+    shape.add_argument("--track-minus", default=None, help="track name inside a .fw minus file")
     shape.add_argument("--output", required=True, type=Path, help="output directory")
     shape.add_argument("--bin-size", type=int, default=250)
     shape.add_argument("--head-bases", type=int, default=10_000)
@@ -321,6 +335,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_contig_map_argument(runon)
     runon.add_argument("--bigwig-plus", required=True, type=Path)
     runon.add_argument("--bigwig-minus", required=True, type=Path)
+    runon.add_argument("--track-plus", default=None, help="track name inside a .fw plus file")
+    runon.add_argument("--track-minus", default=None, help="track name inside a .fw minus file")
     runon.add_argument("--output", required=True, type=Path, help="output directory")
     defaults = RunonConfig()
     runon.add_argument("--bin-size", type=int, default=defaults.bin_size)
@@ -429,8 +445,8 @@ def cmd_shape_profile(args: argparse.Namespace) -> int:
         allow_short_genes=args.allow_short_genes,
     )
     signal = (
-        SignalFile(path=args.bigwig_plus, strand="+"),
-        SignalFile(path=args.bigwig_minus, strand="-"),
+        SignalFile(path=args.bigwig_plus, strand="+", track=args.track_plus),
+        SignalFile(path=args.bigwig_minus, strand="-", track=args.track_minus),
     )
     try:
         profile = _fit_shape_profile(annotation, signal, config=config)
@@ -493,8 +509,8 @@ def cmd_runon_tail(args: argparse.Namespace) -> int:
         tail = _fit_runon_tail(
             annotation,
             (
-                SignalFile(path=args.bigwig_plus, strand="+"),
-                SignalFile(path=args.bigwig_minus, strand="-"),
+                SignalFile(path=args.bigwig_plus, strand="+", track=args.track_plus),
+                SignalFile(path=args.bigwig_minus, strand="-", track=args.track_minus),
             ),
             config=config,
             n_jobs=args.threads,
@@ -639,67 +655,111 @@ def _sample_exposure(row: dict[str, Any], source: Path) -> float:
         ) from None
 
 
+def _optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
 def cmd_count(args: argparse.Namespace) -> int:
     design = _load_design(args.design)
     table = pl.read_csv(args.samples)
-    required = {"sample_id", "bigwig_plus", "bigwig_minus"}
-    missing = required - set(table.columns)
-    if missing:
-        raise SystemExit(f"{args.samples}: missing column(s) {sorted(missing)}")
+    cols = set(table.columns)
+    if "sample_id" not in cols:
+        raise SystemExit(f"{args.samples}: missing column(s) ['sample_id']")
+    has_bw_cols = {"bigwig_plus", "bigwig_minus"}.issubset(cols)
+    has_fw_col = "figwig" in cols
+    if not has_bw_cols and not has_fw_col:
+        missing = sorted({"bigwig_plus", "bigwig_minus"} - cols)
+        raise SystemExit(
+            f"{args.samples}: missing column(s) {missing} (or provide a 'figwig' column)"
+        )
 
-    collected = []
+    contig_cache: dict[Path, set[str]] = {}
+    specs: list[tuple[str, tuple[SignalFile, SignalFile], float]] = []
+    checks = []
+
     for row in table.iter_rows(named=True):
+        sample_id = str(row["sample_id"])
         kind = str(row.get("value_kind") or "raw")
         if kind not in VALUE_KINDS:
             raise SystemExit(
-                f"{args.samples}: sample {row['sample_id']!r} has value_kind "
+                f"{args.samples}: sample {sample_id!r} has value_kind "
                 f"{kind!r}, expected one of {list(VALUE_KINDS)}"
             )
+        fw_path = _optional_str(row.get("figwig")) if has_fw_col else None
+        plus_path = _optional_str(row.get("bigwig_plus")) if has_bw_cols else None
+        minus_path = _optional_str(row.get("bigwig_minus")) if has_bw_cols else None
+        if plus_path is None and minus_path is None:
+            if fw_path is None:
+                raise SystemExit(
+                    f"{args.samples}: sample {sample_id!r} has no signal path "
+                    "(set bigwig_plus/bigwig_minus or figwig)"
+                )
+            plus_path = fw_path
+            minus_path = fw_path
+        elif plus_path is None or minus_path is None:
+            raise SystemExit(
+                f"{args.samples}: sample {sample_id!r} must set both bigwig_plus and bigwig_minus"
+            )
+
+        track_plus = _optional_str(row.get("track_plus"))
+        track_minus = _optional_str(row.get("track_minus"))
         signal = (
-            SignalFile(row["bigwig_plus"], "+", value_kind=kind),  # type: ignore[arg-type]
-            SignalFile(row["bigwig_minus"], "-", value_kind=kind),  # type: ignore[arg-type]
+            SignalFile(plus_path, "+", value_kind=kind, track=track_plus),  # type: ignore[arg-type]
+            SignalFile(minus_path, "-", value_kind=kind, track=track_minus),  # type: ignore[arg-type]
         )
+
+        strand_contigs: dict[str, set[str]] = {}
+        for f in signal:
+            key = Path(f.path).resolve()
+            if key not in contig_cache:
+                contig_cache[key] = set(declared_contigs(f.path))
+            strand_contigs[f.strand] = contig_cache[key]
+
         contigs = check_stranded_contigs(
             design.loci["contig"].to_list(),
             design.loci["strand"].to_list(),
-            {f.strand: set(declared_contigs(f.path)) for f in signal},
+            strand_contigs,
         )
         if contigs.none_match and not args.allow_contig_mismatch:
             raise SystemExit(
-                f"error: sample {row['sample_id']!r}: {contigs.message()}. "
+                f"error: sample {sample_id!r}: {contigs.message()}. "
                 "Pass --allow-contig-mismatch to count anyway."
             )
         if contigs.missing:
             print(
-                f"warning: sample {row['sample_id']!r}: {contigs.message()}; those loci "
+                f"warning: sample {sample_id!r}: {contigs.message()}; those loci "
                 "will be reported as missing_contig",
                 file=sys.stderr,
             )
         check = check_strand_orientation(design, signal, n_jobs=args.threads)
-        print(f"{row['sample_id']}: {check.message()}")
+        print(f"{sample_id}: {check.message()}")
         if check.verdict == "swapped" and not args.allow_strand_mismatch:
             raise SystemExit(
-                f"error: sample {row['sample_id']!r}: most gene-body signal is in the "
-                "opposite-strand file, so bigwig_plus and bigwig_minus look swapped. "
+                f"error: sample {sample_id!r}: most gene-body signal is in the "
+                "opposite-strand file, so plus and minus look swapped. "
                 "Single-end PRO-seq reads are the reverse complement of the RNA; check how "
-                "the BigWigs were made. Pass --allow-strand-mismatch to count anyway."
+                "the signal files were made. Pass --allow-strand-mismatch to count anyway."
             )
         if check.verdict in ("low", "swapped", "insufficient"):
             print(
-                f"warning: sample {row['sample_id']!r}: strand orientation is "
+                f"warning: sample {sample_id!r}: strand orientation is "
                 f"{check.verdict}; check the plus/minus assignment",
                 file=sys.stderr,
             )
-        counts = count_sample(
-            design,
-            row["sample_id"],
-            signal,
-            summary=args.summary,
-            exposure=_sample_exposure(row, args.samples),
-            n_jobs=args.threads,
-        )
+        specs.append((sample_id, signal, _sample_exposure(row, args.samples)))
+        checks.append(check)
+
+    collected = count_samples(
+        design,
+        specs,
+        summary=args.summary,
+        n_jobs=args.threads,
+    )
+    for counts, check in zip(collected, checks, strict=True):
         counts.provenance.update(check.describe())
-        collected.append(counts)
 
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / COUNTS_FILENAME).open("wb") as handle:
@@ -742,6 +802,7 @@ def cmd_fit(args: argparse.Namespace) -> int:
         blas_threads=args.blas_threads,
         n_jobs=args.jobs,
         log_offset=args.log_offset,
+        backend=args.solver_backend,
     )
     result.write(args.output)
     return _report(result, args.max_failure_fraction)

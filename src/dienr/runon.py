@@ -48,13 +48,12 @@ import numpy as np
 import polars as pl
 
 from .annotation import Annotation
-from .counts import SignalFile, open_bigwig, read_loci_binned
+from .counts import SignalFile, open_signal, read_loci_binned
 from .design import (
     Design,
+    DesignTableAccumulator,
     LocusTranscripts,
     build_locus,
-    model_table_frame,
-    transcript_map_frame,
 )
 
 #: Fewer training genes than this triggers a warning: the tail is a ratio of
@@ -230,7 +229,7 @@ def fit_runon_tail(
         genes = candidates.filter(pl.col("strand") == strand)
         if not len(genes):
             continue
-        reader = open_bigwig(item.path)
+        reader = open_signal(item)
         sizes = reader.chrom_sizes
         tails: list[tuple[str, int, int]] = []
         bodies: list[tuple[str, int, int]] = []
@@ -357,8 +356,8 @@ def apply_runon_tail(design: Design, tail: RunonTail, *, extend: bool = True) ->
     tx_start = transcripts["start"].to_numpy()
     tx_end = transcripts["end"].to_numpy()
     tx_plus = transcripts["strand"].to_numpy() == "+"
-    tx_id = transcripts["transcript_id"].to_numpy()
-    tx_gene = transcripts["gene_id"].to_numpy()
+    tx_id = transcripts["transcript_id"].to_list()
+    tx_gene = transcripts["gene_id"].to_list()
     locus_ids = design.loci["locus_id"].to_numpy()
     first = np.searchsorted(tx_locus, locus_ids, side="left")
     last = np.searchsorted(tx_locus, locus_ids, side="right")
@@ -371,8 +370,7 @@ def apply_runon_tail(design: Design, tail: RunonTail, *, extend: bool = True) ->
     bin_lengths: list[np.ndarray] = []
     model_spans: list[np.ndarray] = []
     window_starts: list[int] = []
-    model_rows: list[dict] = []
-    map_rows: list[dict] = []
+    tables = DesignTableAccumulator()
     for row, locus_id in enumerate(locus_ids):
         lid = int(locus_id)
         plus = strands[lid] == "+"
@@ -382,7 +380,7 @@ def apply_runon_tail(design: Design, tail: RunonTail, *, extend: bool = True) ->
         # Plus windows grow past the locus end, so the overhanging last bin
         # gains a real continuation; minus windows grow at the low end.
         clip_end = start + n_bins * width if plus and k else int(locus_ends[lid])
-        a, b = first[row], last[row]
+        a, b = int(first[row]), int(last[row])
         built = build_locus(
             LocusTranscripts(
                 starts=tx_start[a:b],
@@ -398,15 +396,15 @@ def apply_runon_tail(design: Design, tail: RunonTail, *, extend: bool = True) ->
             clip_end=clip_end,
             config=design.config,
             tail=tail.values,
+            tables=tables,
         )
         models.append(built.model)
         masks.append(built.mask)
         bin_lengths.append(built.bin_lengths)
         model_spans.append(built.spans)
         window_starts.append(int(start))
-        model_rows.extend(built.model_rows)
-        map_rows.extend(built.map_rows)
     table = _bins_frame(design, models, masks, bin_lengths, window_starts)
+    transcript_map, model_table = tables.build()
     return replace(
         design,
         models=models,
@@ -415,8 +413,8 @@ def apply_runon_tail(design: Design, tail: RunonTail, *, extend: bool = True) ->
         model_spans=model_spans,
         window_starts=window_starts,
         bins=table,
-        model_table=model_table_frame(model_rows),
-        transcript_map=transcript_map_frame(map_rows),
+        model_table=model_table,
+        transcript_map=transcript_map,
         runon_digest=tail.digest,
         digest=_combined_digest(design.digest, tail.digest + ("|extended" if extend else "")),
     )

@@ -88,3 +88,28 @@ def test_variance_explained_is_nan_when_there_is_none():
     models = np.eye(3)
     observed = np.full(3, 4.0)
     assert np.isnan(variance_explained(models, observed, observed))
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        np.ones((40, 1)),
+        np.linspace(0.5, 3.0, 25)[:, None],
+        np.zeros((10, 1)),
+        np.column_stack([np.ones(20), np.zeros(20)]),
+    ],
+)
+def test_assess_single_model_fast_path_matches_svd(models):
+    """Single-estimated-model norm shortcut must agree with LAPACK SVD."""
+    mask = np.zeros(models.shape[0], dtype=bool)
+    mask[:3] = True
+    got = assess(models, mask=mask)
+    usable = models[~mask, :]
+    supported = usable.any(axis=0)
+    if supported.any() and not supported.all():
+        usable = usable[:, supported]
+    sv = np.linalg.svd(usable, compute_uv=False)
+    expected_sv = float(sv[-1]) if sv.size else 0.0
+    assert got.smallest_singular_value == pytest.approx(expected_sv, rel=1e-14, abs=1e-15)
+    assert got.matrix_rank == (1 if expected_sv > 0 else 0)
+    assert got.condition_number == (1.0 if expected_sv > 0 else float("inf"))

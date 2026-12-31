@@ -19,7 +19,8 @@ scenario against DENR at commit `09d6cde`. Where it departs, it's on purpose.
 | "TMM" | a trimmed mean of fitted abundances | not called TMM; normalization is separate and `abundance_raw` always survives |
 | Likelihoods | least squares (`log` or `identity`) | the same (default), plus experimental `poisson`, `quasi_poisson` and `--log-offset` |
 | Read-through past the PAS | not modelled | the same by default; an experimental [run-on tail](runon-tails.md) |
-| Speed and memory | baseline | about 14.5× faster end to end and 8–9× less peak memory on the benchmarks |
+| Signal formats | BigWig only | BigWig (`.bw`) and multi-sample figwig (`.fw`) cohorts |
+| Speed and memory | baseline | 14.5× faster and 8–9× less peak memory on the R-parity benchmarks; in 0.3.0, a 4-sample whole-genome K562 cohort counts and fits in ~5 s with `.fw` + the Numba batch solver (**5–11×** faster fitting than SciPy L-BFGS-B) |
 
 ## "Counts" are densities in both
 

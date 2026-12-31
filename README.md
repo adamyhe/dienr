@@ -26,10 +26,14 @@ around the method:
   collapsed into one model and mapped, never given duplicated estimates.
 - **Reusable, versioned designs.** Annotation geometry is built once and
   fitted against many samples.
-- **Input checks.** Swapped plus/minus BigWigs and mismatched contig names
+- **Input checks & formats.** Reads stranded BigWig (`.bw`) and multi-sample
+  figwig (`.fw`) cohorts; swapped plus/minus tracks and mismatched contig names
   are caught before counting, and contigs can be renamed explicitly.
-- **Speed.** About 14.5× faster than R DENR on the benchmarks, with 8–9× less
-  memory, and parallel fitting.
+- **Speed.** On a 4-sample whole-genome K562 PRO-seq cohort (18,967
+  protein-coding loci), counting and fitting finishes in **~5 s** with a cohort
+  `.fw` file and the lazy Numba batch solver (**5–11×** faster fitting than
+  SciPy L-BFGS-B; **14.5×** faster and **8–9×** less memory than R DENR on the
+  original parity benchmarks).
 
 ## Quick start
 
@@ -67,8 +71,9 @@ User guide (`docs/`):
 
 - [Getting started](docs/getting-started.md): install, inputs, the four-step
   workflow, recommended settings.
-- [Preparing input BigWigs](docs/input-data.md): what the files must contain,
-  chemistries, converting single-end PRO-seq, the strand check.
+- [Preparing input signal files](docs/input-data.md): BigWig and `.fw`
+  requirements, chemistries, converting single-end PRO-seq, the strand check,
+  and contig renaming.
 - [Concepts](docs/concepts.md): pre-RNA models, loci, equivalence classes,
   masking, fit statuses, what an abundance means.
 - [Choosing a likelihood](docs/likelihoods.md): legacy vs Poisson vs
@@ -88,9 +93,9 @@ is the binding design spec and the record of every validation experiment. See
 ## Status
 
 The DENR pipeline is complete, with R parity in its default mode; the
-experimental options above are implemented and tested. Input is BigWig only, by
-design ([input data](docs/input-data.md)). Not yet written: normalization
-factors, multi-sample group penalties.
+experimental options above are implemented and tested. Input is BigWig (`.bw`)
+or figwig (`.fw`) only, by design ([input data](docs/input-data.md)). Not yet
+written: normalization factors, multi-sample group penalties.
 Validation so far is the DENR authors' simulator plus one real dataset (K562
 PRO-seq).
 
