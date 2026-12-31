@@ -9,6 +9,14 @@ measurements behind each entry.
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-31
+
+A performance and format release (§14.8). Adds native figwig (`.fw`) input
+support with multi-sample batched counting, a lazy Numba-compiled native batch
+solver, and pure-Python/NumPy speedups across design building, fitting, and
+result assembly. Default behavior and R parity (12/12 comparable scenarios) are
+preserved.
+
 ### Added
 
 - Native figwig (`.fw`) support across `counts` (`SignalFile(..., track=...)`, `open_signal`, `read_binned`, `read_loci_binned`, `declared_contigs`, and multi-sample batched `count_samples`), `strand`, `runon`, `shape`, and CLI (`dienr count` sample sheets with `figwig` / `track_plus` / `track_minus`; `--track-plus` / `--track-minus` on `shape-profile` and `runon-tail`). Samples sharing a position-order `.fw` file are decoded together in one multi-track `FigWigReader.read(..., bins=bin_size)` call per strand (~4× faster on 4 samples, ~11× smaller on disk).
