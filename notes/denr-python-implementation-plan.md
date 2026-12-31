@@ -1346,6 +1346,45 @@ objective differed by 0.3–0.6% between distinct boundary local minima. Combine
 4-sample `count` + `fit` (quasi-Poisson, 4 fit / 8 count threads): **24.79 s
 (`.bw` + `scipy`) -> 4.97 s (`.fw` + `numba`, 5.0× faster)**.
 
+**Same-node comparison against R DENR 1.0.0 (R 4.5.3) and historical `dienr`
+versions (`0.1.0`, `0.2.0`, `0.3.0`)** on the same Xeon E5-2620 v4 host, exact
+locus and model counts verified identical (`18,967` loci / `68,575` models on
+K562 protein-coding; `124` / `2,838` dense; `931` / `2,862` sparse):
+
+| K562 protein-coding (18,967 loci) | R DENR 1.0.0 | `dienr 0.1.0` | `dienr 0.2.0` | `dienr 0.3.0` | `0.3.0` vs R / `0.2.0` |
+|---|---:|---:|---:|---:|---|
+| `parse` | 7.54 s | 2.83 s | 2.41 s | **2.19 s** | **3.4×** / 1.1× |
+| `build_design` (default / masked) | 86.68 s / — | 4.56 / 5.93 s | 5.42 / 6.46 s | **2.95 / 2.87 s** | **29.4×** / **1.8–2.3×** |
+| `count` 1s `.bw` (`mean` / `sum`, 8 thr) | 66.15 s / — | 3.92 / 3.73 s | 4.83 / 4.47 s | **2.27 / 1.69 s** | **29.1×** / **2.1–2.6×** |
+| `count` 1s `.fw` (`mean` / `sum`, 8 thr) | — | — | — | **0.90 / 0.90 s** | **73.5× vs R** / **5.0–5.4×** |
+| `fit` 1s legacy (`1 / 4 / 8` jobs) | 74.10 s (1 job) | 19.01 / 7.25 / 5.48 s | 19.36 / 6.53 / 4.40 s | **1.44 / 1.10 / 1.00 s** | **51.5–74.1× vs R** / **4.4–13.4×** |
+| `fit` 1s `quasi_poisson` (`1 / 4 / 8` jobs) | — | 16.79 / 9.26 / 8.50 s | 18.20 / 6.51 / 4.47 s | **1.27 / 0.81 / 0.83 s** | **5.4–14.4× vs `0.2.0`** |
+| **1s total (4 fit / 8 count)** | **234.47 s** | **18.56 s** | **19.19 s** | **8.51 s** (`.bw`) / **7.14 s** (`.fw`) | **27.6× / 32.8× vs R** |
+| **1s peak RSS (cold process, `.bw`)** | **3,731 MB** | — | — | **1,343 MB** (9.62 s cold) | **2.8× less RAM** |
+| `count` 4s `.bw` (`mean` / `sum`, 8 thr) | — | 16.21 / 15.21 s | 19.07 / 18.12 s | **9.15 / 6.68 s** | **2.1–2.7× vs `0.2.0`** |
+| `count` 4s `.fw` (`mean` / `sum`, 8 thr) | — | — | — | **2.41 / 2.33 s** | **7.8–7.9× vs `0.2.0`** |
+| `fit` 4s legacy (`4 / 8` jobs) | — | 28.55 / 19.31 s | 22.81 / 14.05 s | **3.36 / 3.31 s** | **6.8 / 4.2× vs `0.2.0`** |
+| `fit` 4s `quasi_poisson` (`4 / 8` jobs) | — | 35.66 / 29.95 s | 22.25 / 14.66 s | **2.72 / 2.30 s** | **8.2 / 6.4× vs `0.2.0`** |
+| **4s `count`+`fit` legacy (4/8 thr)** | ~561 s (est.) | **44.76 s** | **41.88 s** | **12.51 s** (`.bw`) / **5.77 s** (`.fw`) | **~97× vs R** / **7.3× vs `0.2.0`** |
+| **4s `count`+`fit` `quasi_poisson` (4/8 thr)** | — | **50.87 s** | **40.36 s** | **9.40 s** (`.bw`) / **5.05 s** (`.fw`) | **8.0× vs `0.2.0`** (**10.1× vs `0.1.0`**) |
+
+§14.2 synthetic benchmarks re-timed on the same Xeon node (cold single-process,
+`n_jobs=1`, `.bw`; `0.1.0`/`0.2.0` from local `/tmp`, `0.3.0` from `/home2`
+network FS adding ~2.3 s cold import inside `count_all_samples`):
+
+- **Dense** (124 loci, 2,838 models, 3 samples): R DENR **58.79 s / 1,729 MB**
+  vs `0.1.0` 7.51 s / 753 MB, `0.2.0` 7.59 s / 755 MB, `0.3.0` **6.85 s /
+  633 MB** (`design` 33×, `fit` 8.7×, RSS 2.7×).
+- **Sparse** (931 loci, 2,862 models, 3 samples): R DENR **44.69 s / 1,422 MB**
+  vs `0.1.0` 4.44 s / 700 MB, `0.2.0` 4.56 s / 702 MB, `0.3.0` **4.69 s /
+  625 MB** (`design` 37×, `fit` 14.8×, RSS 2.3×).
+
+**`figwig[fast,isal]` evaluation (`deflate 0.9.0` + `isal 1.9.1`, same node,
+best of 3, `n_jobs=8`):** modest gains — 4-sample K562 `.bw` 1.10–1.23×,
+1-sample `.fw` 1.15–1.18×, 4-sample cohort `.fw` only **1.03–1.04×** (2.22 ->
+2.13 s) because decoding/binning and slicing dominate over inflation. Not added
+as mandatory dependencies; `figwig` uses them automatically if present.
+
 ## 15. Normalization and downstream inference
 
 Fitting and between-sample normalization must be separate operations.

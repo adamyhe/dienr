@@ -2,7 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/dienr)](https://pypi.org/project/dienr/)
 [![Tests](https://github.com/adamyhe/dienr/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/adamyhe/dienr/actions/workflows/ci.yml)
-[![Coverage](https://img.shields.io/badge/coverage-98%25-brightgreen)](https://github.com/adamyhe/dienr)
+[![Coverage](https://img.shields.io/badge/coverage-95%25-brightgreen)](https://github.com/adamyhe/dienr)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/dienr?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/dienr)
 
 Deconvolution of Isoform Expression from Nascent RNAs.
@@ -29,11 +29,12 @@ around the method:
 - **Input checks & formats.** Reads stranded BigWig (`.bw`) and multi-sample
   figwig (`.fw`) cohorts; swapped plus/minus tracks and mismatched contig names
   are caught before counting, and contigs can be renamed explicitly.
-- **Speed.** On a 4-sample whole-genome K562 PRO-seq cohort (18,967
-  protein-coding loci), counting and fitting finishes in **~5 s** with a cohort
-  `.fw` file and the lazy Numba batch solver (**5–11×** faster fitting than
-  SciPy L-BFGS-B; **14.5×** faster and **8–9×** less memory than R DENR on the
-  original parity benchmarks).
+- **Speed.** On whole-genome K562 PRO-seq (18,967 protein-coding loci, 68,575
+  models, same node), a single sample runs in **8.5 s** (`.bw`) / **7.1 s**
+  (`.fw`) vs **234.5 s** for R DENR (**28–33× faster** end-to-end, **51–74×**
+  faster fitting, **2.8×** less peak RAM); a 4-sample cohort counts and fits in
+  **5.1–5.8 s** with cohort `.fw` + the lazy Numba batch solver (**7–10×**
+  faster than `dienr 0.1.0`/`0.2.0`).
 
 ## Quick start
 

@@ -75,14 +75,17 @@ Two solvers exist: `solvers/legacy` (default, the only one with R parity) and `s
 
 ## Performance status
 
-Measured against R DENR on identical data (`scripts/benchmark_*`, plan §14.2), model counts agreeing exactly:
+Measured against R DENR 1.0.0 on identical whole-genome K562 PRO-seq data (Ensembl GRCh37.87 protein-coding: 81,579 tx → 18,967 loci, 68,575 models, same Xeon E5-2620 v4 node, plan §14.8):
 
-| regime | total | fitting | aggregation | design | peak RSS |
-|---|---|---|---|---|---|
-| dense (124 loci, ~18 tx/locus) | **14.9×** | 9.3× | 24× | 27× | 301 MB vs 2417 MB (8.0×) |
-| sparse (955 loci, ~3 models/locus) | **14.5×** | 3.8× | 38× | 14× | 249 MB vs 2265 MB (9.1×) |
+| workload | R DENR 1.0.0 | `dienr 0.1.0` | `dienr 0.2.0` | `dienr 0.3.0` | `0.3.0` vs R / `0.2.0` |
+|---|---:|---:|---:|---:|---|
+| 1s total (`parse` + `design` + `count` + `fit`, 4/8 thr) | 234.5 s | 18.6 s | 19.2 s | **8.5 s** (`.bw`) / **7.1 s** (`.fw`) | **28× / 33× vs R**; 2.3–2.7× vs `0.2.0` |
+| 1s `fit` legacy `log` (1 / 4 / 8 jobs) | 74.1 s (1 job) | 19.0 / 7.2 / 5.5 s | 19.4 / 6.5 / 4.4 s | **1.44 / 1.10 / 1.00 s** | **51–74× vs R**; 4.4–13.4× vs `0.2.0` |
+| 1s peak RSS (cold process, `.bw`) | 3,731 MB | — | — | **1,343 MB** | **2.8× less RAM vs R** |
+| 4s `count` + `fit` legacy (4 fit / 8 count) | ~561 s (est.) | 44.8 s | 41.9 s | **12.5 s** (`.bw`) / **5.8 s** (`.fw`) | **~97× vs R**; **7.3× vs `0.2.0`** |
+| 4s `count` + `fit` `quasi_poisson` (4 fit / 8 count) | — | 50.9 s | 40.4 s | **9.4 s** (`.bw`) / **5.1 s** (`.fw`) | **8.0× vs `0.2.0`** (**10.1× vs `0.1.0`**) |
 
-Both the 3× wall-time and 2× memory targets are met. RSS is measured externally (`/usr/bin/time -l`) for both sides; R has no usable in-process figure since `gc()` reports heap cells, not RSS.
+Original §14.2 synthetic benchmarks (macOS arm64, 3 samples, `n_jobs=1`, `0.1.0` vs R DENR): dense **14.9×** (301 vs 2417 MB, 8.0× RAM), sparse **14.5×** (249 vs 2265 MB, 9.1× RAM); re-timed on Xeon in §14.8 (`0.3.0` vs R DENR: dense 6.85 vs 58.8 s, sparse 4.69 vs 44.7 s incl. ~2.3 s cold Lustre import, sparse `fit` 14.8×, `design` 33–37×). Both 3× wall-time and 2× memory targets are met. RSS is measured externally (`/usr/bin/time -v` on Linux, `-l` on macOS) since R's `gc()` reports heap cells, not RSS.
 
 **Genome scale (plan §14.4–14.7):** a whole-genome protein-coding run is ~30 s on one node.
 - `fit` caps BLAS at one thread by default (`blas_threads`, `--blas-threads`; multithreaded BLAS made fitting 1.26–1.46× slower on tiny matrices).
@@ -102,7 +105,7 @@ Both the 3× wall-time and 2× memory targets are met. RSS is measured externall
 
 ## How the suite is structured
 
-970 tests (~97–98% line coverage). In a checkout without `_reference/`, **37 skip**: the 10 `absent_contig` tests (R cannot produce a golden for that scenario) plus every test reading the R package's `extdata` BigWigs. With `_reference/` present, 960 pass and only the 10 `absent_contig` tests skip. New tests should generate their own inputs (`tests/fixtures/scenarios.py`, `tests/fixtures/bigwig.write_intervals`) so they always run. Run `uv run pytest -q --cov=dienr --cov-report=term-missing` for the breakdown.
+970 tests (~95% line / 93% branch+line coverage combined, measuring `_native.py` under `NUMBA_DISABLE_JIT=1` since `coverage.py` cannot trace compiled `@njit` bodies). In a checkout without `_reference/`, **37 skip**: the 10 `absent_contig` tests (R cannot produce a golden for that scenario) plus every test reading the R package's `extdata` BigWigs. With `_reference/` present, 960 pass and only the 10 `absent_contig` tests skip. New tests should generate their own inputs (`tests/fixtures/scenarios.py`, `tests/fixtures/bigwig.write_intervals`) so they always run. Run `uv run pytest -q --cov=dienr --cov-report=term-missing` for the breakdown.
 
 The test layers, roughly in order of value:
 
