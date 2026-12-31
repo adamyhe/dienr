@@ -17,9 +17,9 @@ To use it from Python in a project, add it as a dependency instead:
 uv add dienr                 # or, in an existing virtualenv: uv pip install dienr
 ```
 
-The core dependencies are NumPy, SciPy, Polars, figwig (BigWig I/O),
-pydantic and threadpoolctl. No R, Bioconductor or genomics interval library is
-needed.
+The core dependencies are NumPy, SciPy, Polars, figwig (BigWig and `.fw` I/O),
+Numba (lazy-loaded for signal I/O and genome-scale fitting), pydantic and
+threadpoolctl. No R, Bioconductor or genomics interval library is needed.
 
 **Older CPUs.** Polars' default build needs AVX2 (Intel Haswell, 2013, or
 newer) and crashes with `Illegal instruction` on older x86 machines. Install
@@ -45,18 +45,20 @@ To work on `dienr` itself, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 - **An annotation** (GTF or GFF). Each transcript becomes a *pre-RNA model*,
   the continuous span from its TSS to its PAS. Exons are ignored, because
   nascent transcription covers introns.
-- **Stranded signal, as two BigWigs per sample** (plus and minus strand),
+- **Stranded signal**, as either two BigWigs per sample (`.bw`, plus and minus
+  strand) or a figwig (`.fw`) file (single-sample or multi-sample cohort),
   holding one count per read at the RNA polymerase position: the usual PRO-seq,
-  GRO-seq or PRO-cap 3′-end tracks. Minus-strand files may store negative
+  GRO-seq or ChRO-seq 3′-end tracks. Minus-strand files may store negative
   values; `dienr` takes strand from what you declare, never from the sign.
 - **They must be made correctly for your chemistry**, which is where most mistakes
-  happen; see [preparing input BigWigs](input-data.md). `dienr count` checks
+  happen; see [preparing input signal files](input-data.md). `dienr count` checks
   each sample's strand orientation and refuses one whose files look swapped.
 - **Contig names must match.** An Ensembl GTF (`1`, `X`) won't match UCSC
-  BigWigs (`chr1`, `chrX`). `dienr` doesn't rename contigs for you. A locus on
-  a contig the BigWig lacks gets status `missing_contig` rather than a silent
-  zero. Rename in the GTF beforehand (e.g. `sed 's/^/chr/'` on non-comment
-  lines).
+  tracks (`chr1`, `chrX`). `dienr` never guesses a renaming, but `build-design
+  --contig-map` accepts presets (`ensembl-to-ucsc`, `ucsc-to-ensembl`) or a
+  two-column mapping file ([contig names](input-data.md#contig-names)). Any
+  locus on an absent contig gets status `missing_contig` rather than a silent
+  zero.
 
 ## The workflow
 
@@ -88,10 +90,28 @@ ctrl_1,ctrl_1_plus.bw,ctrl_1_minus.bw,raw
 ctrl_2,ctrl_2_plus.bw,ctrl_2_minus.bw,raw
 ```
 
+For multi-sample cohorts packed into one figwig (`.fw`) file (smaller on disk
+and decoded in one batched pass per strand; see [input data](input-data.md#multi-sample-cohorts-with-figwig-fw)),
+use `figwig`, `track_plus` and `track_minus` instead:
+
+```csv
+sample_id,figwig,track_plus,track_minus
+ctrl_1,cohort.fw,ctrl_1.-,ctrl_1.+
+ctrl_2,cohort.fw,ctrl_2.-,ctrl_2.+
+```
+
 `value_kind` is optional and defaults to `raw`. It also accepts
 `spike_in_scaled`, `library_normalized` and `other_transformed`. Count
 likelihoods refuse anything that isn't count-equivalent, so declare it
 honestly. An optional `exposure` column supplies a per-sample scale factor.
+
+**Solver backend (`fit --solver-backend`).** By default (`auto`), small runs
+use SciPy's L-BFGS-B without importing Numba, while genome-scale and
+multi-sample runs ($\ge 2{,}000$ multi-model tasks) automatically use the
+Numba-compiled Projected Newton batch solver (**5–11× faster** on whole-genome
+K562 data, falling back to L-BFGS-B on any stalled or $> 64$-model locus). Pass
+`--solver-backend scipy` or `--solver-backend numba` to force one explicitly;
+the choice is recorded as `solver_backend` in `manifest.json`.
 
 ## Recommended settings
 
@@ -148,7 +168,9 @@ isoform stability.
 import polars as pl
 
 abundance = pl.read_parquet("results/model_abundance.parquet")
-ok = abundance.filter(pl.col("solver_status") == "ok")
+usable = abundance.filter(
+    pl.col("solver_status").is_in(["ok", "rank_deficient", "ill_conditioned", "all_zero"])
+)
 ```
 
 Two habits matter:
@@ -157,7 +179,8 @@ Two habits matter:
   annotation can't distinguish at the chosen bin size share one model; see
   [concepts](concepts.md). `transcript_model_map.parquet` maps between them.
 - **Filter on `solver_status`.** A failed fit is `NaN` with a reason, never a
-  zero. Only `ok` (and `all_zero`, a genuine zero) are estimates.
+  zero. Keep every converged status (`ok`, `rank_deficient`, `ill_conditioned`,
+  and `all_zero`), not `ok` alone.
 
 ## From Python
 

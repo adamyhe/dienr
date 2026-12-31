@@ -24,7 +24,7 @@ preserved.
 
 ### Changed
 
-- Bumped `figwig` dependency to `>=0.4.0,<0.5`.
+- Bumped `figwig` dependency to `>=0.4.0,<0.5` and declared `numba>=0.58` directly (imported lazily by `solvers/_native` and `figwig`).
 
 ### Performance
 

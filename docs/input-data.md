@@ -1,11 +1,12 @@
-# Preparing input BigWigs
+# Preparing input signal files
 
-`dienr` reads **stranded BigWigs of RNA polymerase positions**: one count per
-read, at the 3′ end of the nascent RNA, with plus- and minus-strand
-transcription in separate files. It doesn't read BAM files. Turning reads into
-polymerase positions depends on the library chemistry, and the conversion is
-best done by whoever knows the library. A wrong choice doesn't fail: it
-produces files that still look like nascent RNA.
+`dienr` reads **stranded BigWig (`.bw`) or figwig (`.fw`) tracks of RNA
+polymerase positions**: one count per read, at the 3′ end of the nascent RNA,
+with plus- and minus-strand transcription as separate files or tracks. It
+doesn't read BAM files. Turning reads into polymerase positions depends on the
+library chemistry, and the conversion is best done by whoever knows the
+library. A wrong choice doesn't fail: it produces files that still look like
+nascent RNA.
 
 ## What the files must contain
 
@@ -78,7 +79,9 @@ confirm the result with the strand check below.
 For multi-sample cohorts, packing all samples into one position-order `.fw`
 file with `figwig bam2fw` or `figwig bw2fw` is much smaller on disk and lets
 `dienr count` (and `dienr.count_samples`) decode every sample sharing that
-file in one batched pass per strand (~4–8× faster than separate BigWigs):
+file in one batched pass per strand (on a 4-sample K562 PRO-seq genome run,
+**4.6× smaller** on disk and **2.7–3.7× faster** to count than separate
+BigWigs):
 
 ```bash
 figwig bam2fw s1.bam s2.bam s3.bam -s chrom.sizes -n cohort

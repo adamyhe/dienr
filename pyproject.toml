@@ -28,8 +28,10 @@ dependencies = [
     "numpy>=1.24",
     "scipy>=1.11",
     "polars>=1.34,<3",
-    # figwig is pre-1.0 and handles all BigWig I/O: a minor release may change its API.
+    # figwig is pre-1.0 and handles all BigWig and .fw I/O: a minor release may change its API.
     "figwig>=0.4.0,<0.5",
+    # Imported lazily by figwig and solvers/_native (matching figwig's pin).
+    "numba>=0.58",
     "pydantic>=2.0",
     # Caps BLAS threads while fitting: the matrices are tiny (plan 14.4).
     "threadpoolctl>=3.1",
